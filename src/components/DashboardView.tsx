@@ -6,6 +6,7 @@ import {
   Calendar,
   Check,
   ChevronRight,
+  CloudSun,
   Cpu,
   MessageSquare,
   Play,
@@ -13,7 +14,7 @@ import {
   Tv,
   VolumeX,
 } from 'lucide-react';
-import type { KapahSnapshot, ViewportMode } from '../types/kapah';
+import type { KapahSnapshot, ViewportMode, WeatherSummary } from '../types/kapah';
 import { KapahCoreOrb } from './KapahCoreOrb';
 import { StatusIndicator } from './StatusIndicator';
 
@@ -32,11 +33,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const [now, setNow] = useState(() => new Date());
   const [quickPrompt, setQuickPrompt] = useState('');
+  const [weather, setWeather] = useState<WeatherSummary | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const loadWeather = async () => {
+      try {
+        const res = await fetch('/api/weather');
+        if (res.ok) setWeather((await res.json()) as WeatherSummary);
+      } catch {
+        // Keep honest disconnected state
+      }
+    };
+    void loadWeather();
+    const poll = window.setInterval(() => void loadWeather(), 300_000);
+    return () => window.clearInterval(poll);
+  }, [snapshot.systemFlags.weatherCity]);
 
   const hour = now.getHours();
   const greeting =
@@ -107,6 +123,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span>{dateFormatted}</span>
               <span aria-hidden="true">·</span>
               <span>Modo {snapshot.systemFlags.focusMode}</span>
+              {weather && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 normal-case font-mono text-cyan-200 tabular-nums">
+                    <CloudSun className="w-3.5 h-3.5 text-cyan-400" />
+                    {weather.online && weather.temperatureC !== null
+                      ? `${weather.city}: ${Math.round(weather.temperatureC)} °C (${weather.conditionLabel})`
+                      : `${weather.city}: sin conexión meteorológica`}
+                  </span>
+                </>
+              )}
               {snapshot.systemFlags.notificationsMuted && (
                 <>
                   <span aria-hidden="true">·</span>

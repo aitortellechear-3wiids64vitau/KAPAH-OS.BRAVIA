@@ -1,0 +1,38 @@
+name: Build macOS App (KAPAH-macOS-ARM64.app.zip)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'macos-app/**'
+      - 'scripts/build-macos-app.sh'
+      - '.github/workflows/build-macos.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'macos-app/**'
+  workflow_dispatch:
+
+jobs:
+  build-macos-app:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Swift unit tests
+        run: swift test --package-path macos-app
+
+      - name: Build universal macOS .app bundle (ARM64 + x86_64)
+        run: |
+          chmod +x scripts/build-macos-app.sh
+          ./scripts/build-macos-app.sh
+          test -s dist-macos/KAPAH-macOS-ARM64.app.zip
+          ls -lh dist-macos/KAPAH-macOS-ARM64.app.zip
+
+      - name: Upload KAPAH-macOS-ARM64.app.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAPAH-macOS-ARM64.app.zip
+          path: dist-macos/KAPAH-macOS-ARM64.app.zip
+          if-no-files-found: error

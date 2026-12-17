@@ -91,7 +91,10 @@ export function useVoiceWakeWord({
   );
 
   const executeVoiceCommand = useCallback(
-    async (commandText: string) => {
+    async (
+      commandText: string,
+      options?: { briefMode?: boolean; platform?: 'tv' | 'web' | 'macos' | 'ios' }
+    ) => {
       const clean = commandText.trim();
       if (!clean || busyRef.current) return;
       busyRef.current = true;
@@ -103,7 +106,11 @@ export function useVoiceWakeWord({
         const res = await fetch('/api/brain/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: clean }),
+          body: JSON.stringify({
+            message: clean,
+            briefMode: options?.briefMode,
+            platform: options?.platform,
+          }),
         });
         const data = (await res.json()) as { reply?: string; error?: string };
         if (!res.ok) {

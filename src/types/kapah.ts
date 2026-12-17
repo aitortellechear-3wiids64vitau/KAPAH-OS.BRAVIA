@@ -136,6 +136,40 @@ export interface SystemStateFlags {
   wakeWord: string;
   voiceFirstEnabled: boolean;
   voicePrivacyPaused: boolean;
+  aiProvider: 'gemini' | 'groq' | 'openrouter';
+  aiModel: string;
+  briefTvReplies: boolean;
+  rememberPreferences: boolean;
+  weatherCity: string;
+  weatherLat: number;
+  weatherLon: number;
+}
+
+export interface WeatherSummary {
+  online: boolean;
+  city: string;
+  temperatureC: number | null;
+  apparentTempC: number | null;
+  humidityPct: number | null;
+  windKmh: number | null;
+  conditionLabel: string;
+  updatedAt: string;
+  source: string;
+  error?: string;
+}
+
+export interface AiCapabilitiesStatus {
+  activeProvider: 'gemini' | 'groq' | 'openrouter';
+  activeModel: string;
+  briefTvReplies: boolean;
+  rememberPreferences: boolean;
+  providers: Array<{
+    id: 'gemini' | 'groq' | 'openrouter';
+    name: string;
+    configured: boolean;
+    freeTierInfo: string;
+    models: string[];
+  }>;
 }
 
 export interface TransitConfig {

@@ -80,10 +80,18 @@ export default function App() {
       <TvDisplayView
         snapshot={snapshot}
         orbState={voice.orbState}
+        voiceSupported={voice.supported}
+        voiceListening={voice.listening}
+        voiceError={voice.voiceError}
         lastHeard={voice.lastHeard}
         lastReply={voice.lastReply}
         onExitTvMode={() => setViewportMode('auto')}
-        onVoiceCommand={voice.executeVoiceCommand}
+        onVoiceCommand={(cmd) =>
+          voice.executeVoiceCommand(cmd, {
+            briefMode: snapshot.systemFlags.briefTvReplies,
+            platform: 'tv',
+          })
+        }
       />
     );
   }
@@ -305,7 +313,9 @@ export default function App() {
               {activeTab === 'home' && (
                 <HomeRoutinesView snapshot={snapshot} onRefresh={refresh} />
               )}
-              {activeTab === 'system' && <SystemStatusView snapshot={snapshot} />}
+              {activeTab === 'system' && (
+                <SystemStatusView snapshot={snapshot} onRefresh={refresh} />
+              )}
             </>
           )}
         </main>

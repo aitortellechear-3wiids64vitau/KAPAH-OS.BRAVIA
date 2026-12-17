@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <uses-feature
@@ -13,16 +14,25 @@
     <uses-feature
         android:name="android.hardware.touchscreen"
         android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
 
     <application
         android:allowBackup="false"
+        android:banner="@drawable/tv_banner"
+        android:icon="@drawable/ic_launcher_kapah"
         android:label="KAPAH TV"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+        android:theme="@style/Theme.KapahTv"
         android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape">
@@ -33,7 +43,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Boot / Wake Receiver for Sony Bravia KD-32W800 -->
+        <!-- Boot Receiver protegido para Sony Bravia KD-32W800 -->
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
@@ -44,7 +54,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Reversible, non-root AccessibilityService for Sony RMF-TX520E remote button mapping -->
+        <!-- Servicio de Accesibilidad reversible y sin root para mando Sony RMF-TX520E -->
         <service
             android:name=".KeyMapperAccessibilityService"
             android:exported="true"

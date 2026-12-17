@@ -3,6 +3,7 @@ import {
   db,
   getSystemFlags,
   listCalendarEvents,
+  listChatMessages,
   listDevices,
   listGoals,
   listMemories,
@@ -14,11 +15,58 @@ import {
 import { controlSonyBravia, executeRoutine } from './integrations.ts';
 import { getTransitLiveStatus } from './transit.ts';
 import { broadcastEvent } from './ws.ts';
+import type { AiCapabilitiesStatus } from '../src/types/kapah.ts';
 
 function getApiKey(): string | undefined {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key || key === 'MY_GEMINI_API_KEY') return undefined;
   return key;
+}
+
+function getGroqKey(): string | undefined {
+  const key = process.env.GROQ_API_KEY?.trim();
+  return key || undefined;
+}
+
+function getOpenRouterKey(): string | undefined {
+  const key = process.env.OPENROUTER_API_KEY?.trim();
+  return key || undefined;
+}
+
+export function getAiCapabilitiesStatus(): AiCapabilitiesStatus {
+  const flags = getSystemFlags();
+  return {
+    activeProvider: flags.aiProvider,
+    activeModel: flags.aiModel,
+    briefTvReplies: flags.briefTvReplies,
+    rememberPreferences: flags.rememberPreferences,
+    providers: [
+      {
+        id: 'gemini',
+        name: 'Google Gemini API (Nivel gratuito AI Studio)',
+        configured: Boolean(getApiKey()),
+        freeTierInfo:
+          'Nivel gratuito disponible en Google AI Studio con límites por minuto/día; gemini-4-hydrogen recomendado para respuestas rápidas y herramientas.',
+        models: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+      },
+      {
+        id: 'groq',
+        name: 'Groq Cloud (Capa gratuita)',
+        configured: Boolean(getGroqKey()),
+        freeTierInfo:
+          'Capa gratuita sujeta a cuotas de tokens por minuto; requiere GROQ_API_KEY en el servidor.',
+        models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+      },
+      {
+        id: 'openrouter',
+        name: 'OpenRouter (:free models)',
+        configured: Boolean(getOpenRouterKey()),
+        freeTierInfo:
+          'Modelos comunitarios :free sujetos a disponibilidad y límites; requiere OPENROUTER_API_KEY en el servidor.',
+        models: ['meta-llama/llama-3.3-70b-instruct:free', 'google/gemma-3-27b-it:free'],
+      },
+    ],
+  };
 }
 
 let sharedAi: GoogleGenAI | null = null;
@@ -34,7 +82,7 @@ function getAiClient(): GoogleGenAI {
   if (!sharedAi) {
     sharedAi = new GoogleGenAI({
       apiKey: key,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 22000 },
     });
   }
   return sharedAi;
@@ -51,10 +99,26 @@ function getAudioAiClient(): GoogleGenAI {
     sharedAudioAi = new GoogleGenAI({
       apiKey: key,
       apiVersion: 'v1beta',
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 22000 },
     });
   }
   return sharedAudioAi;
+}
+
+async function withAiTimeout<T>(promise: Promise<T>, label: string, ms = 22000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Tiempo de espera agotado (${Math.round(ms / 1000)}s) al consultar ${label}.`));
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 const kapahTools = [
@@ -251,6 +315,12 @@ async function executeKapahTool(
   }
 
   if (name === 'save_authorized_memory') {
+    if (!getSystemFlags().rememberPreferences) {
+      return {
+        ok: false,
+        error: 'El guardado de memoria y preferencias está desactivado en Configuración de privacidad.',
+      };
+    }
     const content = String(args.content || '').trim();
     if (!content) return { ok: false, error: 'Contenido vacío.' };
     const category = args.category ? String(args.category) : 'Autorizado';
@@ -314,61 +384,96 @@ function buildContextPrompt(): string {
   const devices = listDevices();
   const routines = listRoutines();
 
+  const recentHistory = listChatMessages(8).map((m) => ({
+    role: m.role,
+    content: m.content.slice(0, 350),
+  }));
+
   return [
     `Fecha y hora actual del servidor: ${new Date().toISOString()}`,
     `Operador: ${flags.operatorName}`,
     `Modo de concentración actual: ${flags.focusMode} | Notificaciones silenciadas: ${flags.notificationsMuted}`,
+    `Memoria de preferencias activa: ${flags.rememberPreferences}`,
     `Objetivos activos (${goals.length}): ${JSON.stringify(goals.map((g) => ({ id: g.id, title: g.title, progress: g.progress, status: g.status, category: g.category })))}`,
     `Tareas (${tasks.length}): ${JSON.stringify(tasks.map((t) => ({ id: t.id, title: t.title, priority: t.priority, status: t.status, due_date: t.due_date })))}`,
     `Eventos de calendario (${events.length}): ${JSON.stringify(events.map((e) => ({ id: e.id, title: e.title, start_time: e.start_time, location: e.location, is_demo: Boolean(e.is_demo) })))}`,
     `Recordatorios (${reminders.length}): ${JSON.stringify(reminders.map((r) => ({ id: r.id, title: r.title, trigger_type: r.trigger_type, is_done: Boolean(r.is_done) })))}`,
-    `Memorias autorizadas (${memories.length}): ${JSON.stringify(memories.map((m) => ({ id: m.id, category: m.category, content: m.content })))}`,
+    flags.rememberPreferences
+      ? `Memorias autorizadas (${memories.length}): ${JSON.stringify(memories.map((m) => ({ id: m.id, category: m.category, content: m.content })))}`
+      : 'Memorias autorizadas: ocultas porque el usuario desactivó recordar preferencias.',
     `Dispositivos registrados: ${JSON.stringify(devices.map((d) => ({ name: d.name, status: d.integration_status, power: d.power_state, volume: d.volume })))}`,
     `Rutinas disponibles: ${JSON.stringify(routines.map((r) => ({ id: r.id, name: r.name, enabled: Boolean(r.is_enabled) })))}`,
+    `Últimos turnos de conversación (${recentHistory.length}): ${JSON.stringify(recentHistory)}`,
   ].join('\n');
+}
+
+async function runOpenAiCompatibleChat(params: {
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  message: string;
+  providerLabel: string;
+}): Promise<string> {
+  const resp = await fetch(params.endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.message },
+      ],
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`${params.providerLabel} respondió HTTP ${resp.status}: ${errText.slice(0, 180)}`);
+  }
+  const data = (await resp.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const reply = data.choices?.[0]?.message?.content?.trim();
+  if (!reply) {
+    throw new Error(`${params.providerLabel} no devolvió texto de respuesta.`);
+  }
+  return reply;
 }
 
 export async function runKapahBrainChat(params: {
   message: string;
   imageBase64?: string;
   imageMimeType?: string;
+  briefMode?: boolean;
+  platform?: 'tv' | 'web' | 'macos' | 'ios';
 }): Promise<{
   reply: string;
   toolsUsed: string[];
+  providerUsed: string;
+  modelUsed: string;
 }> {
-  const ai = getAiClient();
+  const flags = getSystemFlags();
   const contextBlock = buildContextPrompt();
+  const shouldBeBrief =
+    Boolean(params.briefMode) || (params.platform === 'tv' && flags.briefTvReplies);
 
-  const systemInstruction = `Eres KAPAH OS (KAPAH BRAIN), el asistente personal multimodal de ${getSystemFlags().operatorName}.
+  const systemInstruction = `Eres KAPAH OS (KAPAH BRAIN), el asistente personal multimodal de ${flags.operatorName}.
 Responde siempre en español con claridad, precisión y tono de sistema personal avanzado, sin jerga teatral exagerada.
+${shouldBeBrief ? 'MODO TELEVISIÓN (RESPUESTA BREVE): Responde de forma directa en un máximo de 2 a 3 frases claras aptas para leer en pantalla de TV o escuchar por altavoz.' : ''}
 REGLAS ESTRICTAS DE HONESTIDAD:
 1. Consulta ÚNICAMENTE los datos reales proporcionados en el contexto SQLite adjunto.
 2. NUNCA inventes eventos, tareas, lecturas de sensores, estado de la Sony Bravia o contenido de pantallas que no estén en el contexto o en la imagen adjunta.
 3. Si no tienes datos suficientes para responder algo, dilo explícitamente e indica qué integración o dato falta.
 4. Si un evento tiene is_demo: true, aclara que pertenece al calendario de demostración.
-5. Usa la herramienta save_authorized_memory SOLO si el usuario pide o autoriza explícitamente recordar un dato.
+5. Usa la herramienta save_authorized_memory SOLO si el usuario pide o autoriza explícitamente recordar un dato y la memoria de preferencias está activa.
 6. Propón mejoras de organización concretas cuando veas tareas acumuladas o prioridades altas.
 
 ESTADO REAL EN TIEMPO REAL DEL SISTEMA:
 ${contextBlock}`;
-
-  const inputBlocks: Array<
-    | { type: 'text'; text: string }
-    | { type: 'image'; mime_type: string; data: string }
-  > = [];
-
-  if (params.imageBase64 && params.imageMimeType) {
-    inputBlocks.push({
-      type: 'image',
-      mime_type: params.imageMimeType,
-      data: params.imageBase64,
-    });
-  }
-
-  inputBlocks.push({
-    type: 'text',
-    text: params.message,
-  });
 
   // Persist user message (never storing raw image bytes to respect privacy)
   db.prepare(
@@ -376,57 +481,128 @@ ${contextBlock}`;
   ).run('user', params.message, params.imageBase64 ? 1 : 0, null);
 
   const toolsUsed: string[] = [];
+  let finalText = '';
+  const providerUsed = flags.aiProvider;
+  let modelUsed = flags.aiModel || 'gemini-4-hydrogen';
 
-  const turn1 = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
-    input: inputBlocks,
-    system_instruction: systemInstruction,
-    tools: kapahTools,
-    store: false,
-  });
+  if (providerUsed === 'groq') {
+    const key = getGroqKey();
+    if (!key) {
+      throw new Error(
+        'GROQ_API_KEY no está configurada en el servidor (.env). Configúrala o cambia al proveedor Gemini.'
+      );
+    }
+    if (params.imageBase64) {
+      throw new Error('El proveedor Groq configurado aquí es solo texto; cambia a Gemini para analizar imágenes.');
+    }
+    modelUsed = modelUsed.startsWith('gemini-') ? 'llama-3.3-70b-versatile' : modelUsed;
+    finalText = await runOpenAiCompatibleChat({
+      endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: key,
+      model: modelUsed,
+      systemInstruction,
+      message: params.message,
+      providerLabel: 'Groq',
+    });
+  } else if (providerUsed === 'openrouter') {
+    const key = getOpenRouterKey();
+    if (!key) {
+      throw new Error(
+        'OPENROUTER_API_KEY no está configurada en el servidor (.env). Configúrala o cambia al proveedor Gemini.'
+      );
+    }
+    if (params.imageBase64) {
+      throw new Error('Cambia a Gemini en preferencias para adjuntar imágenes.');
+    }
+    modelUsed = modelUsed.startsWith('gemini-') ? 'meta-llama/llama-3.3-70b-instruct:free' : modelUsed;
+    finalText = await runOpenAiCompatibleChat({
+      endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: key,
+      model: modelUsed,
+      systemInstruction,
+      message: params.message,
+      providerLabel: 'OpenRouter',
+    });
+  } else {
+    const ai = getAiClient();
+    const safeGeminiModels = new Set(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+    modelUsed = safeGeminiModels.has(modelUsed) ? modelUsed : 'gemini-4-hydrogen';
 
-  const functionCalls = (turn1.steps ?? []).filter(
-    (step): step is Extract<typeof step, { type: 'function_call' }> =>
-      step.type === 'function_call'
-  );
+    const inputBlocks: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; mime_type: string; data: string }
+    > = [];
 
-  let finalText = turn1.output_text ?? '';
+    if (params.imageBase64 && params.imageMimeType) {
+      inputBlocks.push({
+        type: 'image',
+        mime_type: params.imageMimeType,
+        data: params.imageBase64,
+      });
+    }
 
-  if (functionCalls.length > 0) {
-    const resultSteps = await Promise.all(
-      functionCalls.map(async (call) => {
-        toolsUsed.push(call.name);
-        const argsObj =
-          typeof call.arguments === 'object' && call.arguments !== null
-            ? (call.arguments as Record<string, unknown>)
-            : {};
-        const result = await executeKapahTool(call.name, argsObj);
-        return {
-          type: 'function_result' as const,
-          call_id: call.id,
-          name: call.name,
-          result: JSON.stringify(result),
-        };
-      })
-    );
-
-    const turn2 = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
-      input: [
-        { type: 'user_input' as const, content: inputBlocks },
-        ...(turn1.steps ?? []),
-        ...resultSteps,
-      ],
-      system_instruction: systemInstruction,
-      tools: kapahTools,
-      store: false,
+    inputBlocks.push({
+      type: 'text',
+      text: params.message,
     });
 
-    finalText = turn2.output_text ?? finalText;
+    const turn1 = await withAiTimeout(
+      ai.interactions.create({
+        model: modelUsed,
+        input: inputBlocks,
+        system_instruction: systemInstruction,
+        tools: kapahTools,
+        store: false,
+      }),
+      modelUsed
+    );
+
+    const functionCalls = (turn1.steps ?? []).filter(
+      (step): step is Extract<typeof step, { type: 'function_call' }> =>
+        step.type === 'function_call'
+    );
+
+    finalText = turn1.output_text ?? '';
+
+    if (functionCalls.length > 0) {
+      const resultSteps = await Promise.all(
+        functionCalls.map(async (call) => {
+          toolsUsed.push(call.name);
+          const argsObj =
+            typeof call.arguments === 'object' && call.arguments !== null
+              ? (call.arguments as Record<string, unknown>)
+              : {};
+          const result = await executeKapahTool(call.name, argsObj);
+          return {
+            type: 'function_result' as const,
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(result),
+          };
+        })
+      );
+
+      const turn2 = await withAiTimeout(
+        ai.interactions.create({
+          model: modelUsed,
+          input: [
+            { type: 'user_input' as const, content: inputBlocks },
+            ...(turn1.steps ?? []),
+            ...resultSteps,
+          ],
+          system_instruction: systemInstruction,
+          tools: kapahTools,
+          store: false,
+        }),
+        modelUsed
+      );
+
+      finalText = turn2.output_text ?? finalText;
+    }
   }
 
   if (!finalText.trim()) {
-    finalText = 'Acción procesada en KAPAH OS.';
+    throw new Error('El modelo de IA no devolvió respuesta.');
   }
 
   db.prepare(
@@ -439,7 +615,7 @@ ${contextBlock}`;
   );
 
   broadcastEvent('state:changed', { entity: 'chat' });
-  return { reply: finalText, toolsUsed };
+  return { reply: finalText, toolsUsed, providerUsed, modelUsed };
 }
 
 export async function analyzeTransientFrame(params: {

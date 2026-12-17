@@ -1,0 +1,105 @@
+name: Build iOS Project & Conditional Signed IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios-app/**'
+      - '.github/workflows/build-ios.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ios-app/**'
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build KAPAH-iOS for iOS Simulator (unsigned verification)
+        run: |
+          xcodebuild \
+            -project ios-app/KAPAH-iOS.xcodeproj \
+            -scheme KAPAH-iOS \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Check Apple signing secrets for .ipa export
+        id: check_signing
+        env:
+          HAS_CERT: ${{ secrets.IOS_CERTIFICATE_BASE64 != '' }}
+          HAS_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD != '' }}
+          HAS_PROV: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 != '' }}
+          HAS_TEAM: ${{ secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_PROV" = "true" ] && [ "$HAS_TEAM" = "true" ]; then
+            echo "can_sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_sign=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::KAPAH-iOS.ipa no generada: faltan secretos de firma Apple Developer (IOS_CERTIFICATE_BASE64, IOS_CERTIFICATE_PASSWORD, IOS_PROVISION_PROFILE_BASE64, APPLE_TEAM_ID). No se genera IPA falsa sin firma."
+          fi
+
+      - name: Archive & Export Signed KAPAH-iOS.ipa
+        if: steps.check_signing.outputs.can_sign == 'true'
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          mkdir -p dist-ios ios-app/build
+          KEYCHAIN_PATH="$RUNNER_TEMP/kapah-signing.keychain-db"
+          security create-keychain -p "temp-keychain-pass" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "temp-keychain-pass" "$KEYCHAIN_PATH"
+
+          echo "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN_PATH" -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PATH="$HOME/Library/MobileDevice/Provisioning Profiles/kapah.mobileprovision"
+          echo "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>development</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -project ios-app/KAPAH-iOS.xcodeproj \
+            -scheme KAPAH-iOS \
+            -configuration Release \
+            -archivePath ios-app/build/KAPAH-iOS.xcarchive \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            archive
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath ios-app/build/KAPAH-iOS.xcarchive \
+            -exportPath dist-ios \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+
+          FOUND_IPA="$(find dist-ios -name '*.ipa' | head -n 1)"
+          test -s "$FOUND_IPA"
+          mv "$FOUND_IPA" dist-ios/KAPAH-iOS.ipa
+
+      - name: Upload Signed KAPAH-iOS.ipa artifact
+        if: steps.check_signing.outputs.can_sign == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAPAH-iOS.ipa
+          path: dist-ios/KAPAH-iOS.ipa
+          if-no-files-found: error

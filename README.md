@@ -1,39 +1,27 @@
-# KAPAH OS — Personal AI System
+# KAPAH OS — Personal AI System Multiplataforma
 
-Plataforma inteligente personal, centro de control doméstico y sistema de organización multimodal diseñado para **Aitor** con soporte real para **MacBook Pro M1 Pro**, **Sony Bravia KD-32W800 (Android TV)** con mando **RMF-TX520E**, **iPhone 16 Plus (PWA + Atajos)**, **Xbox Series S** y **Amazon Echo Dot 4 (Alexa Skill oficial)**.
+Plataforma inteligente personal, centro de control doméstico y asistente multimodal diseñado para **Aitor** en **Web (AI Studio + navegador Sony Bravia)**, **Android TV nativo (Sony Bravia KD-32W800 + DIGI Android TV)**, **macOS Apple Silicon (MacBook Pro M1 Pro)** e **iOS (iPhone 16 Plus)**.
 
-## Módulos principales
-- **Voice First**: Palabra de activación configurable (`"Kapah"`), escucha continua en el navegador con interruptor de privacidad, ejecución de órdenes sobre objetivos, agenda, TV y autobús, y respuesta hablada en español.
-- **KAPAH Brain**: Asistente conversacional multimodal con Gemini (`@google/genai` server-side) y *function calling* directo sobre SQLite y transporte.
-- **KAPAH Transit**: Consultor matinal de autobuses conectado a **EMT Madrid MobilityLabs v2** y horarios programados locales como respaldo explícito (sin tiempos inventados).
-- **KAPAH TV Display**: Interfaz `1366×768` y `16:9` en `?mode=tv` + proyecto nativo **Android TV APK (Kotlin)** en `/tv-display/android-tv/` con `BootReceiver` y `KeyMapperAccessibilityService` para probar el mapeo del mando **RMF-TX520E**.
-- **KAPAH Life**: Objetivos, tareas, calendario con importación `.ics` y deduplicación por `external_id`, recordatorios y webhook de Modos de Concentración de iOS.
-- **KAPAH Vision & Screen**: Cámara USB 100 % local sin retención de vídeo ni envío externo; análisis de pantalla macOS autorizada y tableros HDMI Xbox con Stockfish.
-- **KAPAH Home & Alexa**: Bridge IP para Sony Bravia, bridge Home Assistant y Skill oficial de Alexa para Echo Dot 4 (`/integrations/alexa/`).
+## Módulos y Aplicaciones en este Repositorio
 
-## Estructura del repositorio
-```text
-/
-├── src/                  # Aplicación React + Vite + Tailwind (runtime principal)
-├── server/               # API Express, SQLite (node:sqlite), WebSockets, Gemini, Transit
-├── server.ts             # Punto de entrada full-stack (puerto 3000)
-├── python-backend/       # Companion FastAPI + Stockfish nativo Apple Silicon (M1 Pro)
-├── tv-display/           # Modo TV 1366x768 + APK Android TV Kotlin (/android-tv/)
-├── frontend/             # Documentación de arquitectura de interfaz y diseño HUD
-├── backend/              # Documentación de API REST, WebSockets y variables de entorno
-├── mobile/               # Guía PWA para iPhone 16 Plus e iOS Focus Shortcuts
-├── voice/                # Configuración de palabra de activación y flujo Voice First
-├── vision/               # Política de privacidad local y cero retención de cámara
-├── integrations/         # Alexa Interaction Model y configuración Home Assistant
-├── database/             # Esquema SQLite canónico (schema.sql)
-├── docs/                 # Arquitectura, Sony Bravia KD-32W800, Alexa y guía GitHub
-└── scripts/              # Automatización de instalación en macOS M1 Pro
-```
+| Plataforma / App | Directorio | Estado real | Entregable / Workflow CI |
+| --- | --- | --- | --- |
+| **Web + Backend Core (Node/Express/SQLite/React)** | `/src`, `/server`, `/server.ts` | Compilado y verificado localmente | `KAPAH-Web.zip` (`.github/workflows/build-web.yml`) |
+| **KAPAH Principal — Sony Bravia KD-32W800** | `/tv-display/android-tv/` | Crash de inicio corregido (`Theme.AppCompat`); listo para Gradle CI | `KAPAH-TV.apk` (`.github/workflows/build-android-kapah-tv.yml`) |
+| **KAPAH INFO CRT — Android TV DIGI** | `/kapah-info-crt/` | App independiente CRT offline SQLite + sync; lista para Gradle CI | `KAPAH-INFO-CRT.apk` (`.github/workflows/build-android-info-crt.yml`) |
+| **KAPAH macOS ARM64 (Apple Silicon)** | `/macos-app/`, `/scripts/build-macos-app.sh` | Proyecto SwiftUI + script universal; compila en runner `macos-14` | `KAPAH-macOS-ARM64.app.zip` (`.github/workflows/build-macos.yml`) |
+| **KAPAH iOS (iPhone 16 Plus)** | `/ios-app/` | Proyecto Xcode `com.kapah.ios`; `.ipa` requiere firma Apple Developer | `KAPAH-iOS.ipa` condicional (`.github/workflows/build-ios.yml`) |
+| **Companion Python FastAPI + Stockfish** | `/python-backend/` | Sintaxis validada con `py_compile` | Ejecución local en macOS M1 Pro |
 
-## Arranque rápido en MacBook Pro M1 Pro
+## Hallazgos de Auditoría y Seguridad
+- Consulta [`PROJECT_AUDIT.md`](./PROJECT_AUDIT.md) para el análisis completo de las 5 causas que provocaban el cierre al abrir la APK anterior en Sony Bravia.
+- Consulta [`docs/SHARED_ARCHITECTURE.md`](./docs/SHARED_ARCHITECTURE.md) y [`docs/TESTING_CHECKLIST.md`](./docs/TESTING_CHECKLIST.md).
+- **Seguridad**: Ninguna clave API (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, EMT Madrid) se incluye en clientes móviles/TV/Web. Toda inferencia pasa por el servidor.
+
+## Arranque Rápido en MacBook Pro M1 Pro
 ```bash
 cp .env.example .env
 npm install
 npm run dev
 ```
-Consulta [`docs/GITHUB_SETUP.md`](./docs/GITHUB_SETUP.md) para crear y subir tu repositorio privado **`KAPAH-OS`** sin incluir claves ni la base de datos local `kapah.db`.
+Visita `http://localhost:3000` (escritorio/móvil) o `http://localhost:3000/?mode=tv` (modo televisión con cruceta D-Pad).

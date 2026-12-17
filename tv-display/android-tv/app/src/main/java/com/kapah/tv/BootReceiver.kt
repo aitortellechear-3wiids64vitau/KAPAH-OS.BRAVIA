@@ -3,28 +3,28 @@ package com.kapah.tv
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /**
- * Arranque automático al encender o reiniciar la Sony Bravia KD-32W800.
- *
- * NOTA TÉCNICA DE COMPATIBILIDAD KD-32W800:
- * - En Android TV, BOOT_COMPLETED se ejecuta al encender en frío el televisor.
- * - Al salir del modo reposo rápido (Standby / Eco), Android TV NO vuelve a emitir BOOT_COMPLETED;
- *   en muchos televisores Bravia es necesario verificar si ACTION_SCREEN_ON se despacha o usar
- *   KeyMapperAccessibilityService / botón de acceso directo para despertar KAPAH TV.
- * - No marcar como operativo hasta probar en la KD-32W800 real.
+ * Arranque automático al encender en frío la Sony Bravia KD-32W800.
+ * Envuelto en try/catch para no provocar cierres en Android 10+ si el sistema restringe
+ * inicios de actividad desde segundo plano o al despertar desde reposo profundo (Standby/Eco).
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
-            val prefs = context.getSharedPreferences("kapah_tv_prefs", Context.MODE_PRIVATE)
-            val autoStartEnabled = prefs.getBoolean("auto_start_enabled", true)
+            val prefs = KapahTvPrefs.prefs(context)
+            val autoStartEnabled = prefs.getBoolean(KapahTvPrefs.KEY_AUTO_START_BOOT, true)
             if (autoStartEnabled) {
-                val launchIntent = Intent(context, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                try {
+                    val launchIntent = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    context.startActivity(launchIntent)
+                } catch (e: Exception) {
+                    Log.w("KAPAH_BOOT", "Sistema restringió arranque automático desde segundo plano: ${e.message}")
                 }
-                context.startActivity(launchIntent)
             }
         }
     }

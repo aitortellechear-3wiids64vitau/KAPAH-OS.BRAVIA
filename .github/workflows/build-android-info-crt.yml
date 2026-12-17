@@ -1,0 +1,51 @@
+name: Build Android TV — KAPAH INFO CRT (KAPAH-INFO-CRT.apk)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'kapah-info-crt/**'
+      - '.github/workflows/build-android-info-crt.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'kapah-info-crt/**'
+  workflow_dispatch:
+
+jobs:
+  build-info-crt-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run unit tests, lint and assembleDebug
+        run: gradle -p kapah-info-crt testDebugUnitTest lintDebug assembleDebug --no-daemon
+
+      - name: Verify non-empty KAPAH-INFO-CRT.apk
+        run: |
+          APK_PATH="kapah-info-crt/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          cp "$APK_PATH" KAPAH-INFO-CRT.apk
+          ls -lh KAPAH-INFO-CRT.apk
+
+      - name: Upload KAPAH-INFO-CRT.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAPAH-INFO-CRT.apk
+          path: KAPAH-INFO-CRT.apk
+          if-no-files-found: error

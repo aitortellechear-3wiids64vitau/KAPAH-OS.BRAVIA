@@ -213,7 +213,7 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
                 KAPAH Brain · Asistente Multimodal
               </h2>
               <p className="text-xs text-slate-400">
-                Conectado a objetivos, tareas, agenda y memorias autorizadas en SQLite
+                Proveedor: {snapshot.systemFlags.aiProvider.toUpperCase()} ({snapshot.systemFlags.aiModel}) · Contexto en SQLite
               </p>
             </div>
           </div>

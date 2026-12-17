@@ -97,3 +97,14 @@
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+
+/* Android TV / Sony Bravia D-Pad high-contrast focus feedback */
+[data-tv-focus]:focus,
+[data-tv-focus]:focus-visible {
+  outline: 3px solid #22d3ee !important;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px rgba(34, 211, 238, 0.24);
+  transform: scale(1.02);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+

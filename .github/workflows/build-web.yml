@@ -1,0 +1,72 @@
+name: Build Web & Core API (KAPAH-Web.zip)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: TypeScript lint / typecheck
+        run: npm run lint
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Validate Python FastAPI syntax
+        run: python3 -m py_compile python-backend/main.py
+
+      - name: Run API & DB automated verification suite
+        run: node tests/verify-kapah.mjs
+
+      - name: Security & privacy hygiene check
+        run: |
+          if git ls-files | grep -E '(\.env$|\.env\.local$|kapah\.db)'; then
+            echo "ERROR: Secret env or personal database file is tracked by git."
+            exit 1
+          fi
+
+      - name: Package KAPAH-Web.zip
+        run: |
+          python3 -c "
+          import os, zipfile
+          with zipfile.ZipFile('KAPAH-Web.zip', 'w', zipfile.ZIP_DEFLATED) as zf:
+              for root_target in ['dist', 'server']:
+                  for root, _, files in os.walk(root_target):
+                      for f in files:
+                          full = os.path.join(root, f)
+                          zf.write(full)
+              for single in ['server.ts', 'package.json', 'package-lock.json', '.env.example', 'tsconfig.json']:
+                  if os.path.exists(single):
+                      zf.write(single)
+          "
+          test -s KAPAH-Web.zip
+          unzip -t KAPAH-Web.zip
+
+      - name: Upload KAPAH-Web.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAPAH-Web.zip
+          path: KAPAH-Web.zip
+          if-no-files-found: error

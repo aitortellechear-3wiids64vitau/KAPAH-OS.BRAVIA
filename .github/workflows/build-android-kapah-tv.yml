@@ -1,0 +1,51 @@
+name: Build Android TV — KAPAH Principal (KAPAH-TV.apk)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tv-display/android-tv/**'
+      - '.github/workflows/build-android-kapah-tv.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tv-display/android-tv/**'
+  workflow_dispatch:
+
+jobs:
+  build-kapah-tv-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run unit tests, lint and assembleDebug
+        run: gradle -p tv-display/android-tv testDebugUnitTest lintDebug assembleDebug --no-daemon
+
+      - name: Verify non-empty KAPAH-TV.apk
+        run: |
+          APK_PATH="tv-display/android-tv/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          cp "$APK_PATH" KAPAH-TV.apk
+          ls -lh KAPAH-TV.apk
+
+      - name: Upload KAPAH-TV.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAPAH-TV.apk
+          path: KAPAH-TV.apk
+          if-no-files-found: error

@@ -6,13 +6,20 @@ import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
 import {
   db,
+  getSystemFlags,
+  listActivities,
+  listCalendarEvents,
+  listGoals,
+  listReminders,
   listRoutines,
+  listTasks,
   logActivity,
   setSystemFlag,
   updateTransitConfig,
 } from './server/db.ts';
 import {
   analyzeTransientFrame,
+  getAiCapabilitiesStatus,
   runKapahBrainChat,
   synthesizeKapahSpeech,
   transcribeKapahAudio,
@@ -26,6 +33,7 @@ import {
   queryHomeAssistantStates,
 } from './server/integrations.ts';
 import { getTransitLiveStatus } from './server/transit.ts';
+import { getLiveWeather } from './server/weather.ts';
 import { broadcastEvent, initWebSocketServer } from './server/ws.ts';
 import type { RoutineAction } from './src/types/kapah.ts';
 
@@ -38,6 +46,35 @@ async function startServer(): Promise<void> {
   // Full state snapshot
   app.get('/api/snapshot', (_req, res) => {
     res.json(buildSnapshot());
+  });
+
+  // Live weather (Open-Meteo real API, no API key required)
+  app.get('/api/weather', async (_req, res) => {
+    const weather = await getLiveWeather();
+    res.json(weather);
+  });
+
+  // AI provider & free-tier status (never leaks API keys)
+  app.get('/api/ai/status', (_req, res) => {
+    res.json(getAiCapabilitiesStatus());
+  });
+
+  // Compact shared sync feed for KAPAH INFO CRT & KAPAH TV native clients
+  app.get('/api/crt/sync', async (_req, res) => {
+    const [weather, transit] = await Promise.all([getLiveWeather(), getTransitLiveStatus()]);
+    const flags = getSystemFlags();
+    res.json({
+      serverTimeIso: new Date().toISOString(),
+      operatorName: flags.operatorName,
+      focusMode: flags.focusMode,
+      weather,
+      tasks: listTasks(),
+      goals: listGoals(),
+      calendarEvents: listCalendarEvents(),
+      reminders: listReminders(),
+      activities: listActivities(12),
+      transit,
+    });
   });
 
   // Goals CRUD
@@ -308,7 +345,7 @@ async function startServer(): Promise<void> {
     res.json(outcome);
   });
 
-  // System flags (mute, focusMode, presence, voice-first)
+  // System flags (mute, focusMode, presence, voice-first, AI preferences, weather city)
   app.post('/api/system/flags', (req, res) => {
     const {
       notificationsMuted,
@@ -317,6 +354,13 @@ async function startServer(): Promise<void> {
       wakeWord,
       voiceFirstEnabled,
       voicePrivacyPaused,
+      aiProvider,
+      aiModel,
+      briefTvReplies,
+      rememberPreferences,
+      weatherCity,
+      weatherLat,
+      weatherLon,
     } = req.body ?? {};
     if (typeof notificationsMuted === 'boolean') {
       setSystemFlag('notificationsMuted', String(notificationsMuted));
@@ -337,8 +381,29 @@ async function startServer(): Promise<void> {
     if (typeof voicePrivacyPaused === 'boolean') {
       setSystemFlag('voicePrivacyPaused', String(voicePrivacyPaused));
     }
+    if (aiProvider === 'gemini' || aiProvider === 'groq' || aiProvider === 'openrouter') {
+      setSystemFlag('aiProvider', aiProvider);
+    }
+    if (typeof aiModel === 'string' && aiModel.trim()) {
+      setSystemFlag('aiModel', aiModel.trim());
+    }
+    if (typeof briefTvReplies === 'boolean') {
+      setSystemFlag('briefTvReplies', String(briefTvReplies));
+    }
+    if (typeof rememberPreferences === 'boolean') {
+      setSystemFlag('rememberPreferences', String(rememberPreferences));
+    }
+    if (typeof weatherCity === 'string' && weatherCity.trim()) {
+      setSystemFlag('weatherCity', weatherCity.trim());
+    }
+    if (typeof weatherLat === 'number' && Number.isFinite(weatherLat)) {
+      setSystemFlag('weatherLat', String(weatherLat));
+    }
+    if (typeof weatherLon === 'number' && Number.isFinite(weatherLon)) {
+      setSystemFlag('weatherLon', String(weatherLon));
+    }
     broadcastEvent('state:changed', { entity: 'system' });
-    res.json({ ok: true });
+    res.json({ ok: true, systemFlags: getSystemFlags() });
   });
 
   // KAPAH TRANSIT endpoints
@@ -407,18 +472,24 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // KAPAH Brain (Gemini Multimodal + Tool Calling)
+  // KAPAH Brain (Gemini Multimodal + Tool Calling + Multi-provider)
   app.post('/api/brain/chat', async (req, res) => {
     try {
-      const { message, imageBase64, imageMimeType } = req.body ?? {};
+      const { message, imageBase64, imageMimeType, briefMode, platform } = req.body ?? {};
       if (!message || typeof message !== 'string' || !message.trim()) {
         res.status(400).json({ error: 'El mensaje es obligatorio.' });
         return;
       }
+      const safePlatform =
+        platform === 'tv' || platform === 'web' || platform === 'macos' || platform === 'ios'
+          ? platform
+          : undefined;
       const result = await runKapahBrainChat({
         message: message.trim(),
         imageBase64: typeof imageBase64 === 'string' ? imageBase64 : undefined,
         imageMimeType: typeof imageMimeType === 'string' ? imageMimeType : undefined,
+        briefMode: typeof briefMode === 'boolean' ? briefMode : undefined,
+        platform: safePlatform,
       });
       res.json(result);
     } catch (err) {

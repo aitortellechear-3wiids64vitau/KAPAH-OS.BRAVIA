@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KapahTv" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">@color/kapah_bg</item>
+        <item name="colorPrimary">@color/kapah_blue</item>
+        <item name="colorPrimaryDark">@color/kapah_bg</item>
+        <item name="colorAccent">@color/kapah_cyan</item>
+        <item name="android:textColorPrimary">@color/kapah_text</item>
+    </style>
+
+    <color name="kapah_bg">#050912</color>
+    <color name="kapah_surface">#0B1324</color>
+    <color name="kapah_blue">#2563EB</color>
+    <color name="kapah_cyan">#22D3EE</color>
+    <color name="kapah_text">#F1F5F9</color>
+</resources>

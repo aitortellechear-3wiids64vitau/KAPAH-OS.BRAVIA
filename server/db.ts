@@ -166,11 +166,25 @@ export function seedInitialData(): void {
     insertKv.run('wakeWord', process.env.KAPAH_WAKE_WORD || 'Kapah');
     insertKv.run('voiceFirstEnabled', 'true');
     insertKv.run('voicePrivacyPaused', 'false');
+    insertKv.run('aiProvider', 'gemini');
+    insertKv.run('aiModel', 'gemini-4-hydrogen');
+    insertKv.run('briefTvReplies', 'true');
+    insertKv.run('rememberPreferences', 'true');
+    insertKv.run('weatherCity', process.env.KAPAH_WEATHER_CITY || 'Madrid');
+    insertKv.run('weatherLat', process.env.KAPAH_WEATHER_LAT || '40.4168');
+    insertKv.run('weatherLon', process.env.KAPAH_WEATHER_LON || '-3.7038');
   } else {
     const ensureKv = db.prepare('INSERT OR IGNORE INTO system_kv (key, value) VALUES (?, ?)');
     ensureKv.run('wakeWord', process.env.KAPAH_WAKE_WORD || 'Kapah');
     ensureKv.run('voiceFirstEnabled', 'true');
     ensureKv.run('voicePrivacyPaused', 'false');
+    ensureKv.run('aiProvider', 'gemini');
+    ensureKv.run('aiModel', 'gemini-4-hydrogen');
+    ensureKv.run('briefTvReplies', 'true');
+    ensureKv.run('rememberPreferences', 'true');
+    ensureKv.run('weatherCity', process.env.KAPAH_WEATHER_CITY || 'Madrid');
+    ensureKv.run('weatherLat', process.env.KAPAH_WEATHER_LAT || '40.4168');
+    ensureKv.run('weatherLon', process.env.KAPAH_WEATHER_LON || '-3.7038');
   }
 
   db.prepare(
@@ -408,6 +422,10 @@ export function getSystemFlags(): SystemStateFlags {
     value: string;
   }>;
   const map = new Map(rows.map((r) => [r.key, r.value]));
+  const rawProvider = map.get('aiProvider');
+  const aiProvider: 'gemini' | 'groq' | 'openrouter' =
+    rawProvider === 'groq' || rawProvider === 'openrouter' ? rawProvider : 'gemini';
+
   return {
     notificationsMuted: map.get('notificationsMuted') === 'true',
     focusMode: map.get('focusMode') || 'Estándar',
@@ -417,6 +435,13 @@ export function getSystemFlags(): SystemStateFlags {
     wakeWord: map.get('wakeWord') || process.env.KAPAH_WAKE_WORD || 'Kapah',
     voiceFirstEnabled: map.get('voiceFirstEnabled') !== 'false',
     voicePrivacyPaused: map.get('voicePrivacyPaused') === 'true',
+    aiProvider,
+    aiModel: map.get('aiModel') || 'gemini-4-hydrogen',
+    briefTvReplies: map.get('briefTvReplies') !== 'false',
+    rememberPreferences: map.get('rememberPreferences') !== 'false',
+    weatherCity: map.get('weatherCity') || process.env.KAPAH_WEATHER_CITY || 'Madrid',
+    weatherLat: Number(map.get('weatherLat') || process.env.KAPAH_WEATHER_LAT || '40.4168'),
+    weatherLon: Number(map.get('weatherLon') || process.env.KAPAH_WEATHER_LON || '-3.7038'),
   };
 }
 
