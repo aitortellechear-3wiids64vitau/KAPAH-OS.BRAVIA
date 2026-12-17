@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_desc">Servicio reversible sin root para detectar el código del botón Prime Video en el mando Sony RMF-TX520E y abrir KAPAH TV.</string>
+</resources>

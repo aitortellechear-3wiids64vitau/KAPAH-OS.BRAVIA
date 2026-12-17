@@ -1,0 +1,65 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "kapah",
+      "intents": [
+        {
+          "name": "ActivateKapahIntent",
+          "slots": [],
+          "samples": [
+            "activa kapah",
+            "inicia kapah",
+            "abre mi panel",
+            "estado del sistema"
+          ]
+        },
+        {
+          "name": "RestModeIntent",
+          "slots": [],
+          "samples": [
+            "activa modo descanso",
+            "pon el modo descanso",
+            "modo noche",
+            "buenas noches kapah"
+          ]
+        },
+        {
+          "name": "RoutineQueryIntent",
+          "slots": [],
+          "samples": [
+            "consulta mi rutina",
+            "qué tengo hoy",
+            "qué hay en mi agenda",
+            "dime mis objetivos y tareas"
+          ]
+        },
+        {
+          "name": "NextBusIntent",
+          "slots": [],
+          "samples": [
+            "cuándo pasa el siguiente autobús",
+            "próximo autobús",
+            "dime mi autobús de la mañana"
+          ]
+        },
+        {
+          "name": "AddTaskIntent",
+          "slots": [
+            {
+              "name": "TaskText",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "añade {TaskText} a mis tareas",
+            "apunta {TaskText}",
+            "recuérdame {TaskText}"
+          ]
+        },
+        { "name": "AMAZON.HelpIntent", "samples": [] },
+        { "name": "AMAZON.StopIntent", "samples": [] },
+        { "name": "AMAZON.CancelIntent", "samples": [] }
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "defaultWakeWord": "Kapah",
+  "locale": "es-ES",
+  "continuousLocalRecognition": true,
+  "requireExplicitActivation": true,
+  "privacyControls": {
+    "pauseToggleAvailable": true,
+    "visualListeningIndicator": true,
+    "audioStoredToDisk": false,
+    "echoDotRawMicUsed": false
+  },
+  "tts": {
+    "provider": "gemini-3.8-flash-lite-tts",
+    "browserFallback": "speechSynthesis (es-ES)"
+  }
+}

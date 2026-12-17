@@ -1,0 +1,36 @@
+# KAPAH OS — Configuración de ejemplo para Home Assistant
+# Sustituye las IP y tokens mediante secrets.yaml (nunca subas tokens reales a GitHub).
+
+bravia_tv:
+  # Sony Bravia KD-32W800 (Android TV) en red local LAN
+  # También puedes usar la integración nativa "Sony Bravia TV" desde la UI de Home Assistant.
+
+rest_command:
+  kapah_routine_rest:
+    url: "http://MACBOOK_M1_LAN_IP:3000/api/routines/2/execute"
+    method: POST
+    headers:
+      Content-Type: "application/json"
+
+  kapah_routine_arrival:
+    url: "http://MACBOOK_M1_LAN_IP:3000/api/routines/1/execute"
+    method: POST
+    headers:
+      Content-Type: "application/json"
+
+  kapah_alexa_webhook:
+    url: "http://MACBOOK_M1_LAN_IP:3000/api/integrations/alexa/webhook"
+    method: POST
+    headers:
+      Content-Type: "application/json"
+      x-kapah-alexa-secret: !secret kapah_alexa_secret
+    payload: '{"command": "{{ command }}"}'
+
+automation:
+  - alias: "KAPAH — Llegada a casa al encender Sony Bravia"
+    trigger:
+      - platform: state
+        entity_id: media_player.sony_bravia_kd_32w800
+        to: "on"
+    action:
+      - service: rest_command.kapah_routine_arrival
