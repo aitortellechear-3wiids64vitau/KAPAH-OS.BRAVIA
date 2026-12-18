@@ -5,24 +5,35 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
 import {
+  clearChatHistoryAndSummary,
   db,
+  getBraviaSchedule,
   getSystemFlags,
   listActivities,
   listCalendarEvents,
   listGoals,
   listReminders,
   listRoutines,
+  listStudyExams,
+  listStudySessions,
   listTasks,
+  listTimers,
+  listUnavailableDays,
   logActivity,
   setSystemFlag,
+  updateBraviaSchedule,
   updateTransitConfig,
 } from './server/db.ts';
 import {
   analyzeTransientFrame,
+  assertFreeModelAllowed,
   getAiCapabilitiesStatus,
+  getDefaultModelForProvider,
+  isFreeModelAllowed,
   runKapahBrainChat,
   synthesizeKapahSpeech,
   transcribeKapahAudio,
+  tryHandleZeroLlmIntent,
 } from './server/gemini.ts';
 import {
   buildSnapshot,
@@ -31,11 +42,19 @@ import {
   handleAlexaSkillRequest,
   parseAndImportIcs,
   queryHomeAssistantStates,
+  runBraviaScheduleTick,
+  startBraviaScheduler,
 } from './server/integrations.ts';
+import {
+  createExamAndPlan,
+  getTodayStudyPromptSummary,
+  rebalanceStudyPlans,
+  updateStudySession,
+} from './server/study.ts';
 import { getTransitLiveStatus } from './server/transit.ts';
 import { getLiveWeather } from './server/weather.ts';
 import { broadcastEvent, initWebSocketServer } from './server/ws.ts';
-import type { RoutineAction } from './src/types/kapah.ts';
+import type { FreeAiProviderId, RoutineAction, StudyDifficulty, StudyTopic } from './src/types/kapah.ts';
 
 async function startServer(): Promise<void> {
   const app = express();
@@ -46,6 +65,13 @@ async function startServer(): Promise<void> {
   // Full state snapshot
   app.get('/api/snapshot', (_req, res) => {
     res.json(buildSnapshot());
+  });
+
+  // Filtered activity & error logs for Web Admin Center
+  app.get('/api/logs', (req, res) => {
+    const level = typeof req.query.level === 'string' ? req.query.level : undefined;
+    const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 60));
+    res.json({ logs: listActivities(limit, level) });
   });
 
   // Live weather (Open-Meteo real API, no API key required)
@@ -60,21 +86,223 @@ async function startServer(): Promise<void> {
   });
 
   // Compact shared sync feed for KAPAH INFO CRT & KAPAH TV native clients
-  app.get('/api/crt/sync', async (_req, res) => {
+  const syncHandler = async (_req: express.Request, res: express.Response) => {
     const [weather, transit] = await Promise.all([getLiveWeather(), getTransitLiveStatus()]);
     const flags = getSystemFlags();
     res.json({
       serverTimeIso: new Date().toISOString(),
       operatorName: flags.operatorName,
       focusMode: flags.focusMode,
+      systemFlags: flags,
       weather,
       tasks: listTasks(),
       goals: listGoals(),
       calendarEvents: listCalendarEvents(),
       reminders: listReminders(),
+      timers: listTimers(),
+      studyExams: listStudyExams(),
+      studySessions: listStudySessions(),
+      studyTodaySummary: getTodayStudyPromptSummary(),
+      braviaSchedule: getBraviaSchedule(),
       activities: listActivities(12),
       transit,
     });
+  };
+  app.get('/api/crt/sync', syncHandler);
+  app.get('/api/tv/sync', syncHandler);
+
+  // Timers CRUD (persisted in SQLite + synchronized across devices)
+  app.get('/api/timers', (_req, res) => {
+    res.json({ timers: listTimers() });
+  });
+
+  app.post('/api/timers', (req, res) => {
+    const { label, duration_seconds, minutes } = req.body ?? {};
+    const totalSec = Math.max(
+      5,
+      Math.round(Number(duration_seconds) || (Number(minutes) || 0) * 60)
+    );
+    if (!Number.isFinite(totalSec) || totalSec <= 0) {
+      res.status(400).json({ error: 'Duración de temporizador inválida.' });
+      return;
+    }
+    const cleanLabel =
+      typeof label === 'string' && label.trim()
+        ? label.trim()
+        : `Temporizador ${Math.round(totalSec / 60)} min`;
+    const targetEpochMs = Date.now() + totalSec * 1000;
+    const info = db
+      .prepare(
+        "INSERT INTO timers (label, duration_seconds, target_epoch_ms, status) VALUES (?, ?, ?, 'running')"
+      )
+      .run(cleanLabel, totalSec, targetEpochMs);
+    const id = Number(info.lastInsertRowid);
+    logActivity('TEMPORIZADOR', 'Temporizador creado', `${cleanLabel} (${totalSec}s)`);
+    broadcastEvent('state:changed', { entity: 'timers' });
+    res.status(201).json({
+      id,
+      label: cleanLabel,
+      duration_seconds: totalSec,
+      target_epoch_ms: targetEpochMs,
+      status: 'running',
+    });
+  });
+
+  app.patch('/api/timers/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const { status } = req.body ?? {};
+    if (!['running', 'completed', 'cancelled'].includes(String(status))) {
+      res.status(400).json({ error: 'Estado de temporizador inválido.' });
+      return;
+    }
+    db.prepare('UPDATE timers SET status = ? WHERE id = ?').run(String(status), id);
+    broadcastEvent('state:changed', { entity: 'timers' });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/timers/:id', (req, res) => {
+    const id = Number(req.params.id);
+    db.prepare('DELETE FROM timers WHERE id = ?').run(id);
+    broadcastEvent('state:changed', { entity: 'timers' });
+    res.json({ ok: true });
+  });
+
+  // Intelligent Study Planner API
+  app.get('/api/study/plans', (_req, res) => {
+    res.json({
+      exams: listStudyExams(),
+      sessions: listStudySessions(),
+      unavailableDays: listUnavailableDays(),
+      todaySummary: getTodayStudyPromptSummary(),
+    });
+  });
+
+  app.post('/api/study/exams', (req, res) => {
+    const { subject, exam_date, difficulty = 'media', topics = [] } = req.body ?? {};
+    if (!subject || typeof subject !== 'string' || !subject.trim() || !exam_date) {
+      res.status(400).json({ error: 'Asignatura y fecha de examen son obligatorias.' });
+      return;
+    }
+    const cleanDiff: StudyDifficulty =
+      difficulty === 'baja' || difficulty === 'alta' ? difficulty : 'media';
+    const cleanTopics: StudyTopic[] = Array.isArray(topics)
+      ? topics
+          .map((t: unknown) => {
+            if (typeof t === 'string') return { name: t, difficulty: cleanDiff };
+            const obj = t as { name?: string; difficulty?: StudyDifficulty };
+            return {
+              name: String(obj.name || '').trim(),
+              difficulty:
+                obj.difficulty === 'baja' || obj.difficulty === 'alta' ? obj.difficulty : cleanDiff,
+            };
+          })
+          .filter((t) => t.name.length > 0)
+      : [];
+
+    const created = createExamAndPlan({
+      subject: subject.trim(),
+      examDate: String(exam_date).slice(0, 10),
+      difficulty: cleanDiff,
+      topics: cleanTopics,
+    });
+    broadcastEvent('state:changed', { entity: 'study' });
+    res.status(201).json(created);
+  });
+
+  app.delete('/api/study/exams/:id', (req, res) => {
+    const id = Number(req.params.id);
+    db.prepare('DELETE FROM study_exams WHERE id = ?').run(id);
+    logActivity('PLANIFICADOR ESTUDIO', 'Examen eliminado', `ID #${id}`);
+    broadcastEvent('state:changed', { entity: 'study' });
+    res.json({ ok: true });
+  });
+
+  app.patch('/api/study/sessions/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const { status, session_date, duration_minutes, topic, notes } = req.body ?? {};
+    const updated = updateStudySession(id, {
+      status:
+        status === 'pending' || status === 'completed' || status === 'skipped'
+          ? status
+          : undefined,
+      session_date: typeof session_date === 'string' ? session_date.slice(0, 10) : undefined,
+      duration_minutes:
+        typeof duration_minutes === 'number' && duration_minutes >= 15
+          ? Math.round(duration_minutes)
+          : undefined,
+      topic: typeof topic === 'string' && topic.trim() ? topic.trim() : undefined,
+      notes: typeof notes === 'string' ? notes : undefined,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Sesión de estudio no encontrada.' });
+      return;
+    }
+    broadcastEvent('state:changed', { entity: 'study' });
+    res.json({ ok: true, session: updated });
+  });
+
+  app.post('/api/study/unavailable', (req, res) => {
+    const { day_date, reason = 'Día bloqueado por el usuario' } = req.body ?? {};
+    if (!day_date || typeof day_date !== 'string') {
+      res.status(400).json({ error: 'Fecha YYYY-MM-DD requerida.' });
+      return;
+    }
+    const cleanDate = day_date.slice(0, 10);
+    db.prepare(
+      'INSERT INTO study_unavailable_days (day_date, reason) VALUES (?, ?) ON CONFLICT(day_date) DO UPDATE SET reason = excluded.reason'
+    ).run(cleanDate, String(reason));
+    rebalanceStudyPlans();
+    logActivity('PLANIFICADOR ESTUDIO', 'Día no disponible añadido y plan reajustado', cleanDate);
+    broadcastEvent('state:changed', { entity: 'study' });
+    res.status(201).json({ ok: true, day_date: cleanDate });
+  });
+
+  app.delete('/api/study/unavailable/:date', (req, res) => {
+    const cleanDate = String(req.params.date).slice(0, 10);
+    db.prepare('DELETE FROM study_unavailable_days WHERE day_date = ?').run(cleanDate);
+    rebalanceStudyPlans();
+    broadcastEvent('state:changed', { entity: 'study' });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/study/rebalance', (_req, res) => {
+    rebalanceStudyPlans();
+    broadcastEvent('state:changed', { entity: 'study' });
+    res.json({
+      ok: true,
+      exams: listStudyExams(),
+      sessions: listStudySessions(),
+    });
+  });
+
+  // Sony Bravia Mon-Fri Auto Power Schedule
+  app.get('/api/bravia/schedule', (_req, res) => {
+    res.json(getBraviaSchedule());
+  });
+
+  app.post('/api/bravia/schedule', (req, res) => {
+    const { enabled, power_on_time, power_off_time, weekdays_only, mac_address } = req.body ?? {};
+    const updated = updateBraviaSchedule({
+      enabled: typeof enabled === 'boolean' ? enabled : undefined,
+      power_on_time: typeof power_on_time === 'string' ? power_on_time.slice(0, 5) : undefined,
+      power_off_time: typeof power_off_time === 'string' ? power_off_time.slice(0, 5) : undefined,
+      weekdays_only: typeof weekdays_only === 'boolean' ? weekdays_only : undefined,
+      mac_address: typeof mac_address === 'string' ? mac_address : undefined,
+    });
+    logActivity(
+      'AUTOMATIZACIÓN TV',
+      'Horario Sony Bravia actualizado',
+      `ON ${updated.power_on_time} / OFF ${updated.power_off_time} (${updated.weekdays_only ? 'L-V' : 'Todos los días'})`
+    );
+    broadcastEvent('state:changed', { entity: 'bravia_schedule' });
+    res.json(updated);
+  });
+
+  app.post('/api/bravia/test-schedule', async (req, res) => {
+    const { action } = req.body ?? {};
+    const forced = action === 'power_off' ? 'power_off' : 'power_on';
+    const result = await runBraviaScheduleTick(forced);
+    res.json(result);
   });
 
   // Goals CRUD
@@ -264,8 +492,20 @@ async function startServer(): Promise<void> {
 
   app.patch('/api/reminders/:id', (req, res) => {
     const id = Number(req.params.id);
-    const { is_done } = req.body ?? {};
-    db.prepare('UPDATE reminders SET is_done = ? WHERE id = ?').run(is_done ? 1 : 0, id);
+    const { is_done, title, trigger_time } = req.body ?? {};
+    const existing = db.prepare('SELECT * FROM reminders WHERE id = ?').get(id) as
+      | { title: string; trigger_time: string | null; is_done: number }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Recordatorio no encontrado.' });
+      return;
+    }
+    db.prepare('UPDATE reminders SET is_done = ?, title = ?, trigger_time = ? WHERE id = ?').run(
+      is_done !== undefined ? (is_done ? 1 : 0) : existing.is_done,
+      typeof title === 'string' && title.trim() ? title.trim() : existing.title,
+      trigger_time !== undefined ? trigger_time : existing.trigger_time,
+      id
+    );
     broadcastEvent('state:changed', { entity: 'reminders' });
     res.json({ ok: true });
   });
@@ -345,7 +585,7 @@ async function startServer(): Promise<void> {
     res.json(outcome);
   });
 
-  // System flags (mute, focusMode, presence, voice-first, AI preferences, weather city)
+  // System flags
   app.post('/api/system/flags', (req, res) => {
     const {
       notificationsMuted,
@@ -381,11 +621,42 @@ async function startServer(): Promise<void> {
     if (typeof voicePrivacyPaused === 'boolean') {
       setSystemFlag('voicePrivacyPaused', String(voicePrivacyPaused));
     }
-    if (aiProvider === 'gemini' || aiProvider === 'groq' || aiProvider === 'openrouter') {
-      setSystemFlag('aiProvider', aiProvider);
+    const currentFlags = getSystemFlags();
+    let targetProvider: FreeAiProviderId = currentFlags.aiProvider;
+    if (
+      aiProvider === 'groq' ||
+      aiProvider === 'gemini' ||
+      aiProvider === 'openrouter' ||
+      aiProvider === 'mistral'
+    ) {
+      targetProvider = aiProvider;
     }
+
     if (typeof aiModel === 'string' && aiModel.trim()) {
-      setSystemFlag('aiModel', aiModel.trim());
+      const requestedModel = aiModel.trim();
+      // Reject paid or disallowed models unless the caller changed provider without changing the previous provider's default model
+      const isSwappingProviderOnly =
+        aiProvider && aiProvider !== currentFlags.aiProvider && requestedModel === currentFlags.aiModel;
+      if (isSwappingProviderOnly) {
+        setSystemFlag('aiProvider', targetProvider);
+        setSystemFlag('aiModel', getDefaultModelForProvider(targetProvider));
+      } else {
+        try {
+          const validated = assertFreeModelAllowed(targetProvider, requestedModel);
+          setSystemFlag('aiProvider', targetProvider);
+          setSystemFlag('aiModel', validated);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Modelo no permitido por el bloqueo gratuito.',
+          });
+          return;
+        }
+      }
+    } else if (aiProvider && targetProvider !== currentFlags.aiProvider) {
+      setSystemFlag('aiProvider', targetProvider);
+      if (!isFreeModelAllowed(targetProvider, currentFlags.aiModel)) {
+        setSystemFlag('aiModel', getDefaultModelForProvider(targetProvider));
+      }
     }
     if (typeof briefTvReplies === 'boolean') {
       setSystemFlag('briefTvReplies', String(briefTvReplies));
@@ -406,9 +677,11 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, systemFlags: getSystemFlags() });
   });
 
-  // KAPAH TRANSIT endpoints
-  app.get('/api/transit/status', async (_req, res) => {
-    const status = await getTransitLiveStatus();
+  // KAPAH TRANSIT endpoints (supports optional stopId / line queries)
+  app.get('/api/transit/status', async (req, res) => {
+    const stopId = typeof req.query.stopId === 'string' ? req.query.stopId : undefined;
+    const lineFilter = typeof req.query.line === 'string' ? req.query.line : undefined;
+    const status = await getTransitLiveStatus({ stopId, lineFilter });
     res.json(status);
   });
 
@@ -443,7 +716,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/transit/schedules', (req, res) => {
-    const { stop_id = '', line, destination = '', scheduled_time, days_of_week = 'L-V' } =
+    const { stop_id = '5255', line, destination = '', scheduled_time, days_of_week = 'L-V' } =
       req.body ?? {};
     if (!line || !scheduled_time) {
       res.status(400).json({ error: 'Línea y hora programada (HH:MM) son obligatorias.' });
@@ -472,7 +745,18 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // KAPAH Brain (Gemini Multimodal + Tool Calling + Multi-provider)
+  // Direct Zero-LLM Voice Intent Endpoint (0 API tokens consumed)
+  app.post('/api/voice/intent', async (req, res) => {
+    const { message } = req.body ?? {};
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      res.status(400).json({ error: 'Comando requerido.' });
+      return;
+    }
+    const intentResult = await tryHandleZeroLlmIntent(message.trim());
+    res.json(intentResult);
+  });
+
+  // KAPAH Brain (Groq Free Primary + Multi-Provider Free Auto-Failover + Zero-LLM Fast Path)
   app.post('/api/brain/chat', async (req, res) => {
     try {
       const { message, imageBase64, imageMimeType, briefMode, platform } = req.body ?? {};
@@ -645,7 +929,7 @@ async function startServer(): Promise<void> {
     res.status(400).json({ error: 'Payload de Apple Shortcut no reconocido.' });
   });
 
-  // Alexa Official Custom Skill & Routine Webhook (Echo Dot 4 remains 100% official Alexa)
+  // Alexa Official Custom Skill & Routine Webhook
   app.post('/api/integrations/alexa/skill', async (req, res) => {
     const secret = process.env.ALEXA_WEBHOOK_SECRET?.trim();
     if (secret) {
@@ -687,22 +971,27 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, message: 'Acción procesada en KAPAH OS.' });
   });
 
-  // Reset chat history
+  // Reset chat history & conversation summary
   app.delete('/api/brain/history', (_req, res) => {
-    db.prepare('DELETE FROM chat_messages').run();
+    clearChatHistoryAndSummary();
     broadcastEvent('state:changed', { entity: 'chat' });
     res.json({ ok: true });
   });
 
   const server = http.createServer(app);
   initWebSocketServer(server);
+  startBraviaScheduler();
 
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (!isProd || !fs.existsSync(distDir)) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server },
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

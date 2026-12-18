@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Home, Play, Plus, Power, RefreshCw, Speaker, Tv, Volume2, Workflow } from 'lucide-react';
+import { Clock, Home, Play, Plus, Power, RefreshCw, Save, Speaker, Tv, Volume2, Workflow } from 'lucide-react';
 import type { KapahSnapshot, RoutineAction } from '../types/kapah';
 import { StatusIndicator } from './StatusIndicator';
 
@@ -12,6 +12,23 @@ export const HomeRoutinesView: React.FC<HomeRoutinesViewProps> = ({ snapshot, on
   const bravia = snapshot.devices.find((d) => d.slug === 'sony-bravia-kd32w800');
   const [braviaVolume, setBraviaVolume] = useState<number>(bravia?.volume ?? 24);
   const [braviaFeedback, setBraviaFeedback] = useState<string | null>(null);
+
+  const [schedEnabled, setSchedEnabled] = useState<boolean>(
+    snapshot.braviaSchedule.enabled === 1
+  );
+  const [schedOnTime, setSchedOnTime] = useState<string>(
+    snapshot.braviaSchedule.power_on_time || '07:15'
+  );
+  const [schedOffTime, setSchedOffTime] = useState<string>(
+    snapshot.braviaSchedule.power_off_time || '08:00'
+  );
+  const [schedWeekdaysOnly, setSchedWeekdaysOnly] = useState<boolean>(
+    snapshot.braviaSchedule.weekdays_only === 1
+  );
+  const [schedMac, setSchedMac] = useState<string>(
+    snapshot.braviaSchedule.mac_address || ''
+  );
+  const [schedFeedback, setSchedFeedback] = useState<string | null>(null);
 
   const [haEntities, setHaEntities] = useState<
     Array<{ entity_id: string; state: string; friendly_name?: string }>
@@ -40,6 +57,38 @@ export const HomeRoutinesView: React.FC<HomeRoutinesViewProps> = ({ snapshot, on
     });
     const data = (await res.json()) as { ok: boolean; message: string };
     setBraviaFeedback(data.message);
+    await onRefresh();
+  };
+
+  const saveBraviaSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSchedFeedback(null);
+    const res = await fetch('/api/bravia/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: schedEnabled,
+        power_on_time: schedOnTime,
+        power_off_time: schedOffTime,
+        weekdays_only: schedWeekdaysOnly,
+        mac_address: schedMac.trim(),
+      }),
+    });
+    if (res.ok) {
+      setSchedFeedback('Programación automática de Sony Bravia guardada en el servidor cloud.');
+      await onRefresh();
+    }
+  };
+
+  const testBraviaScheduleAction = async (action: 'power_on' | 'power_off') => {
+    setSchedFeedback(null);
+    const res = await fetch('/api/bravia/test-schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    const data = (await res.json()) as { summary?: string };
+    setSchedFeedback(data.summary || 'Prueba ejecutada.');
     await onRefresh();
   };
 
@@ -207,6 +256,108 @@ export const HomeRoutinesView: React.FC<HomeRoutinesViewProps> = ({ snapshot, on
               {braviaFeedback}
             </p>
           )}
+
+          {/* Mon-Fri 07:15 ON / 08:00 OFF Automatic Power Schedule */}
+          <form
+            onSubmit={saveBraviaSchedule}
+            className="space-y-3 border-t border-sky-400/15 pt-4 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-cyan-200">
+                <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                Automatización Matinal (Lunes a Viernes)
+              </span>
+              <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={schedEnabled}
+                  onChange={(e) => setSchedEnabled(e.target.checked)}
+                  className="accent-cyan-400"
+                />
+                Activa
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-slate-400">Encender a las</span>
+                <input
+                  type="time"
+                  value={schedOnTime}
+                  onChange={(e) => setSchedOnTime(e.target.value)}
+                  className="w-full rounded-lg border border-sky-400/20 bg-slate-950/70 px-2.5 py-1.5 font-mono text-slate-100"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Apagar a las</span>
+                <input
+                  type="time"
+                  value={schedOffTime}
+                  onChange={(e) => setSchedOffTime(e.target.value)}
+                  className="w-full rounded-lg border border-sky-400/20 bg-slate-950/70 px-2.5 py-1.5 font-mono text-slate-100"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">MAC Wake-on-LAN (opcional)</span>
+                <input
+                  type="text"
+                  value={schedMac}
+                  onChange={(e) => setSchedMac(e.target.value)}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                  className="w-full rounded-lg border border-sky-400/20 bg-slate-950/70 px-2.5 py-1.5 font-mono text-slate-100"
+                />
+              </label>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={schedWeekdaysOnly}
+                onChange={(e) => setSchedWeekdaysOnly(e.target.checked)}
+                className="accent-cyan-400"
+              />
+              Solo lunes a viernes (omitir sábado y domingo)
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" /> Guardar horario
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void testBraviaScheduleAction('power_on')}
+                  className="rounded-lg border border-sky-400/25 px-2.5 py-1.5 text-xs text-slate-200 hover:border-cyan-400/50 cursor-pointer"
+                >
+                  Probar encendido
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void testBraviaScheduleAction('power_off')}
+                  className="rounded-lg border border-sky-400/25 px-2.5 py-1.5 text-xs text-slate-200 hover:border-rose-400/50 cursor-pointer"
+                >
+                  Probar apagado
+                </button>
+              </div>
+            </div>
+
+            {snapshot.braviaSchedule.last_run_summary && (
+              <p className="text-[11px] text-slate-400">
+                Última acción: {snapshot.braviaSchedule.last_run_summary}
+              </p>
+            )}
+
+            {schedFeedback && (
+              <p className="text-xs text-cyan-200">{schedFeedback}</p>
+            )}
+
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Nota técnica Sony Bravia KD-32W800: para encender desde reposo completo requiere «Inicio Remoto» (Wake-on-LAN) activado en Ajustes de Red del televisor, o bien un bridge HDMI-CEC / enchufe inteligente en la misma red local que alcance el servidor o Home Assistant.
+            </p>
+          </form>
         </section>
 
         {/* Home Assistant + Echo Dot 4 */}

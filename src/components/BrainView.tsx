@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { KapahSnapshot } from '../types/kapah';
 import { KapahCoreOrb, type OrbState } from './KapahCoreOrb';
+import { speakSpanishLocally } from '../utils/localSpeech';
 
 interface BrainViewProps {
   snapshot: KapahSnapshot;
@@ -27,6 +28,8 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
   const [voiceEnabled, setVoiceEnabled] = useState(!snapshot.systemFlags.notificationsMuted);
   const [recording, setRecording] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [failoverNote, setFailoverNote] = useState<string | null>(null);
+  const [canContinue, setCanContinue] = useState(false);
   const [attachedImage, setAttachedImage] = useState<{
     base64: string;
     mimeType: string;
@@ -53,34 +56,19 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
 
   const playTts = async (text: string) => {
     if (!voiceEnabled || snapshot.systemFlags.notificationsMuted) return;
-    try {
-      setOrbState('speaking');
-      const res = await fetch('/api/brain/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      if (!res.ok) {
-        setOrbState('idle');
-        return;
-      }
-      const data = (await res.json()) as { audioBase64: string; mimeType: string };
-      const audio = new Audio(`data:${data.mimeType};base64,${data.audioBase64}`);
-      audio.onended = () => setOrbState('idle');
-      audio.onerror = () => setOrbState('idle');
-      await audio.play();
-    } catch {
-      setOrbState('idle');
-    }
+    await speakSpanishLocally(text, {
+      onStart: () => setOrbState('speaking'),
+      onEnd: () => setOrbState('idle'),
+    });
   };
 
-  const handleSend = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const message = input.trim();
-    if (!message || sending) return;
+  const sendPromptText = async (message: string) => {
+    const clean = message.trim();
+    if (!clean || sending) return;
 
     setSending(true);
     setErrorMsg(null);
+    setFailoverNote(null);
     setOrbState('thinking');
 
     try {
@@ -88,17 +76,24 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message,
+          message: clean,
           imageBase64: attachedImage?.base64,
           imageMimeType: attachedImage?.mimeType,
         }),
       });
-      const data = (await res.json()) as { reply?: string; error?: string };
+      const data = (await res.json()) as {
+        reply?: string;
+        error?: string;
+        failoverNote?: string;
+        canContinue?: boolean;
+      };
       if (!res.ok) {
         throw new Error(data.error || `Error HTTP ${res.status}`);
       }
       setInput('');
       setAttachedImage(null);
+      setFailoverNote(data.failoverNote ?? null);
+      setCanContinue(Boolean(data.canContinue));
       await onRefresh();
       if (data.reply && voiceEnabled && !snapshot.systemFlags.notificationsMuted) {
         void playTts(data.reply);
@@ -111,6 +106,11 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
     } finally {
       setSending(false);
     }
+  };
+
+  const handleSend = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    await sendPromptText(input);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -213,7 +213,7 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
                 KAPAH Brain · Asistente Multimodal
               </h2>
               <p className="text-xs text-slate-400">
-                Proveedor: {snapshot.systemFlags.aiProvider.toUpperCase()} ({snapshot.systemFlags.aiModel}) · Contexto en SQLite
+                Proveedor: {snapshot.systemFlags.aiProvider.toUpperCase()} · {snapshot.systemFlags.aiModel} · Nivel gratuito (0 €) · Voz local sin consumo de tokens
               </p>
             </div>
           </div>
@@ -315,9 +315,27 @@ export const BrainView: React.FC<BrainViewProps> = ({ snapshot, onRefresh }) => 
           <div ref={messagesEndRef} />
         </div>
 
+        {failoverNote && (
+          <div className="mx-5 mb-2 rounded-lg border border-amber-400/35 bg-amber-950/35 px-3.5 py-2 text-xs text-amber-200">
+            {failoverNote}
+          </div>
+        )}
+
         {errorMsg && (
           <div className="mx-5 mb-2 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3.5 py-2 text-xs text-rose-200">
             {errorMsg}
+          </div>
+        )}
+
+        {canContinue && !sending && (
+          <div className="mx-5 mb-2 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => void sendPromptText('Continúa la explicación anterior desde donde la dejaste.')}
+              className="rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 cursor-pointer whitespace-nowrap"
+            >
+              Continuar respuesta
+            </button>
           </div>
         )}
 

@@ -11,7 +11,7 @@ async function loginEmtMadrid(): Promise<string> {
   const clientId = process.env.EMT_CLIENT_ID?.trim();
   const passKey = process.env.EMT_PASS_KEY?.trim();
   if (!clientId || !passKey) {
-    throw new Error('Faltan EMT_CLIENT_ID y EMT_PASS_KEY en el servidor.');
+    throw new Error('Faltan EMT_CLIENT_ID y EMT_PASS_KEY en las variables del servidor.');
   }
 
   if (cachedEmtToken && Date.now() < cachedEmtToken.expiresAt) {
@@ -24,7 +24,7 @@ async function loginEmtMadrid(): Promise<string> {
       'X-ClientId': clientId,
       passKey,
     },
-    signal: AbortSignal.timeout(6000),
+    signal: AbortSignal.timeout(6500),
   });
 
   if (!resp.ok) {
@@ -50,10 +50,11 @@ async function loginEmtMadrid(): Promise<string> {
   return token;
 }
 
-function computeScheduledDepartures(): TransitDeparture[] {
+function computeScheduledDepartures(stopOverride?: string, lineOverride?: string): TransitDeparture[] {
   const config = getTransitConfig();
+  const targetStop = stopOverride?.trim() || config.stop_id.trim();
   const schedules = listTransitSchedules();
-  const favLines = config.favorite_lines
+  const favLines = (lineOverride?.trim() || config.favorite_lines || '174')
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
@@ -62,7 +63,7 @@ function computeScheduledDepartures(): TransitDeparture[] {
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
 
   const filtered = schedules.filter((s) => {
-    if (config.stop_id && s.stop_id && s.stop_id !== config.stop_id) return false;
+    if (targetStop && s.stop_id && s.stop_id !== targetStop) return false;
     if (favLines.length > 0 && !favLines.includes(s.line.toLowerCase())) return false;
     return true;
   });
@@ -86,8 +87,19 @@ function computeScheduledDepartures(): TransitDeparture[] {
     .sort((a, b) => (a.estimateMinutes ?? 9999) - (b.estimateMinutes ?? 9999));
 }
 
-export async function getTransitLiveStatus(): Promise<TransitLiveStatus> {
-  const config = getTransitConfig();
+export async function getTransitLiveStatus(options?: {
+  stopId?: string;
+  lineFilter?: string;
+}): Promise<TransitLiveStatus> {
+  const rawConfig = getTransitConfig();
+  const targetStop = options?.stopId?.trim() || rawConfig.stop_id.trim() || '5255';
+  const targetFavLines = options?.lineFilter?.trim() || rawConfig.favorite_lines.trim() || '174';
+  const config = {
+    ...rawConfig,
+    stop_id: targetStop,
+    favorite_lines: targetFavLines,
+  };
+
   const schedules = listTransitSchedules();
   const nowIso = new Date().toISOString();
 
@@ -95,12 +107,12 @@ export async function getTransitLiveStatus(): Promise<TransitLiveStatus> {
     isConfigured(process.env.EMT_CLIENT_ID) && isConfigured(process.env.EMT_PASS_KEY);
 
   // Case 1: Official EMT Madrid live API configured + stop_id present
-  if (config.provider === 'emt_madrid' && config.stop_id.trim() && hasEmtCreds) {
+  if (config.provider === 'emt_madrid' && targetStop && hasEmtCreds) {
     try {
       const token = await loginEmtMadrid();
-      const stopId = encodeURIComponent(config.stop_id.trim());
+      const encodedStop = encodeURIComponent(targetStop);
       const resp = await fetch(
-        `https://openapi.emtmadrid.es/v2/transport/busemtmad/stops/${stopId}/arrives/`,
+        `https://openapi.emtmadrid.es/v2/transport/busemtmad/stops/${encodedStop}/arrives/`,
         {
           method: 'POST',
           headers: {
@@ -114,7 +126,7 @@ export async function getTransitLiveStatus(): Promise<TransitLiveStatus> {
             Text_IncidencesRequired_YN: 'Y',
             DateTime_Referenced_Incidences_YYYYMMDD: nowIso.slice(0, 10).replace(/-/g, ''),
           }),
-          signal: AbortSignal.timeout(7000),
+          signal: AbortSignal.timeout(7500),
         }
       );
 
@@ -143,7 +155,7 @@ export async function getTransitLiveStatus(): Promise<TransitLiveStatus> {
       };
 
       const arriveList = json.data?.[0]?.Arrive ?? [];
-      const favLines = config.favorite_lines
+      const favLines = targetFavLines
         .split(',')
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean);
@@ -172,29 +184,43 @@ export async function getTransitLiveStatus(): Promise<TransitLiveStatus> {
         .map((inc) => [inc.title, inc.description, inc.cause].filter(Boolean).join(' — '))
         .filter(Boolean);
 
-      logActivity('KAPAH TRANSIT', 'Consulta EMT Madrid', `Parada ${config.stop_id}: ${departures.length} llegadas.`);
+      logActivity(
+        'KAPAH TRANSIT',
+        'Consulta EMT Madrid',
+        `Parada ${targetStop} (${targetFavLines}): ${departures.length} llegadas.`
+      );
 
       return {
         config,
         schedules,
         status: 'FUNCIONANDO',
         dataMode: 'realtime_official',
-        statusMessage: `Datos oficiales en tiempo real de EMT Madrid (parada ${config.stop_id}).`,
+        statusMessage:
+          departures.length > 0
+            ? `EMT Madrid tiempo real · Parada ${targetStop} (Línea ${targetFavLines})`
+            : `EMT Madrid conectado en parada ${targetStop}, pero sin autobuses activos ahora para línea ${targetFavLines}.`,
         departures,
         incidents,
         lastCheckedAt: nowIso,
       };
     } catch (err) {
-      const scheduled = computeScheduledDepartures();
+      const errMsg = err instanceof Error ? err.message : 'Error de red';
+      logActivity(
+        'KAPAH TRANSIT',
+        'Error consultando EMT Madrid',
+        `Parada ${targetStop}: ${errMsg}`,
+        'error'
+      );
+      const scheduled = computeScheduledDepartures(targetStop, targetFavLines);
       return {
         config,
         schedules,
         status: 'PENDIENTE DE CONFIGURACIÓN',
         dataMode: scheduled.length > 0 ? 'scheduled_only' : 'unconfigured',
-        statusMessage: `No se pudo consultar EMT Madrid en tiempo real (${err instanceof Error ? err.message : 'error'}). ${
+        statusMessage: `No se pudo consultar EMT Madrid en tiempo real para parada ${targetStop} (${errMsg}). ${
           scheduled.length > 0
             ? 'Mostrando únicamente horarios programados guardados.'
-            : 'Sin horarios programados.'
+            : 'No se inventan tiempos estimados sin conexión oficial.'
         }`,
         departures: scheduled,
         incidents: [],
@@ -204,30 +230,27 @@ export async function getTransitLiveStatus(): Promise<TransitLiveStatus> {
   }
 
   // Case 2: Scheduled local timetable fallback (explicitly labeled as non-realtime)
-  const scheduled = computeScheduledDepartures();
+  const scheduled = computeScheduledDepartures(targetStop, targetFavLines);
   if (scheduled.length > 0) {
     return {
       config,
       schedules,
       status: hasEmtCreds ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
       dataMode: 'scheduled_only',
-      statusMessage:
-        'Sin API oficial de tiempo real configurada: mostrando exclusivamente horarios programados (no son tiempos reales).',
+      statusMessage: `Parada ${targetStop} · Línea ${targetFavLines}: faltan credenciales EMT en servidor; mostrando solo horarios programados locales.`,
       departures: scheduled,
       incidents: [],
       lastCheckedAt: nowIso,
     };
   }
 
-  // Case 3: Unconfigured
+  // Case 3: Unconfigured EMT credentials (stop 5255 / line 174 ready, never fakes times)
   return {
     config,
     schedules,
     status: 'PENDIENTE DE CONFIGURACIÓN',
     dataMode: 'unconfigured',
-    statusMessage: !config.stop_id.trim()
-      ? 'Configura tu ciudad, parada habitual y líneas favoritas (y EMT_CLIENT_ID / EMT_PASS_KEY para tiempo real en Madrid).'
-      : 'Añade EMT_CLIENT_ID y EMT_PASS_KEY en .env para tiempos reales de Madrid, o carga horarios programados de tu parada.',
+    statusMessage: `Parada ${targetStop} (Línea ${targetFavLines}) configurada. Añade EMT_CLIENT_ID y EMT_PASS_KEY en las variables de entorno del servidor para consultar llegadas reales de EMT Madrid.`,
     departures: [],
     incidents: [],
     lastCheckedAt: nowIso,

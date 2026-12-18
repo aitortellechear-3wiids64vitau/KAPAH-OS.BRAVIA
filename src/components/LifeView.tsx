@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Bell, Calendar, Check, Plus, Smartphone, Target, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Bell, Calendar, Check, Plus, Smartphone, Target, Timer, Trash2, Upload } from 'lucide-react';
 import type { KapahSnapshot } from '../types/kapah';
 
 interface LifeViewProps {
@@ -8,6 +8,7 @@ interface LifeViewProps {
 }
 
 export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [goalTitle, setGoalTitle] = useState('');
   const [goalCategory, setGoalCategory] = useState('Personal');
   const [goalDate, setGoalDate] = useState('');
@@ -22,8 +23,17 @@ export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
 
   const [remTitle, setRemTitle] = useState('');
   const [remType, setRemType] = useState<'time' | 'presence'>('time');
+  const [remTime, setRemTime] = useState('');
+
+  const [timerLabel, setTimerLabel] = useState('');
+  const [timerMinutes, setTimerMinutes] = useState(10);
 
   const [icsStatus, setIcsStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
 
   const createGoal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,9 +127,14 @@ export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
     await fetch('/api/reminders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: remTitle.trim(), trigger_type: remType }),
+      body: JSON.stringify({
+        title: remTitle.trim(),
+        trigger_type: remType,
+        trigger_time: remTime || null,
+      }),
     });
     setRemTitle('');
+    setRemTime('');
     await onRefresh();
   };
 
@@ -130,6 +145,42 @@ export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
       body: JSON.stringify({ is_done: isDone === 0 }),
     });
     await onRefresh();
+  };
+
+  const deleteReminder = async (id: number) => {
+    await fetch(`/api/reminders/${id}`, { method: 'DELETE' });
+    await onRefresh();
+  };
+
+  const createTimer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const mins = Math.max(1, Number(timerMinutes) || 1);
+    await fetch('/api/timers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: timerLabel.trim() || `Temporizador ${mins} min`,
+        minutes: mins,
+      }),
+    });
+    setTimerLabel('');
+    await onRefresh();
+  };
+
+  const deleteTimer = async (id: number) => {
+    await fetch(`/api/timers/${id}`, { method: 'DELETE' });
+    await onRefresh();
+  };
+
+  const formatTimerRemaining = (targetMs: number) => {
+    const remSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+    const hrs = Math.floor(remSec / 3600);
+    const mins = Math.floor((remSec % 3600) / 60);
+    const secs = remSec % 60;
+    if (hrs > 0) {
+      return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   };
 
   const handleIcsUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -409,28 +460,35 @@ export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
             </h2>
           </div>
 
-          <form onSubmit={createReminder} className="flex gap-2">
+          <form onSubmit={createReminder} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
             <input
               type="text"
               value={remTitle}
               onChange={(e) => setRemTitle(e.target.value)}
               placeholder="Nuevo recordatorio..."
-              className="flex-1 rounded-lg border border-sky-400/20 bg-slate-950/70 px-3 py-2 text-xs text-slate-100"
+              className="sm:col-span-6 rounded-lg border border-sky-400/20 bg-slate-950/70 px-3 py-2 text-xs text-slate-100"
             />
             <select
               value={remType}
               onChange={(e) => setRemType(e.target.value as 'time' | 'presence')}
-              className="rounded-lg border border-sky-400/20 bg-slate-950/70 px-2 py-2 text-xs text-slate-200"
+              className="sm:col-span-3 rounded-lg border border-sky-400/20 bg-slate-950/70 px-2 py-2 text-xs text-slate-200"
             >
               <option value="time">Hora</option>
               <option value="presence">Presencia</option>
             </select>
             <button
               type="submit"
-              className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
+              className="sm:col-span-3 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
             >
               Crear
             </button>
+            <input
+              type="datetime-local"
+              value={remTime}
+              onChange={(e) => setRemTime(e.target.value)}
+              aria-label="Fecha y hora del recordatorio"
+              className="sm:col-span-12 rounded-lg border border-sky-400/20 bg-slate-950/70 px-3 py-2 text-xs font-mono text-slate-200"
+            />
           </form>
 
           <ul className="divide-y divide-sky-400/10 max-h-48 overflow-y-auto">
@@ -439,10 +497,10 @@ export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
                 <button
                   type="button"
                   onClick={() => void toggleReminder(rem.id, rem.is_done)}
-                  className="flex items-center gap-2.5 text-left cursor-pointer"
+                  className="flex items-center gap-2.5 text-left cursor-pointer min-w-0"
                 >
                   <span
-                    className={`h-4 w-4 rounded border flex items-center justify-center ${
+                    className={`h-4 w-4 shrink-0 rounded border flex items-center justify-center ${
                       rem.is_done
                         ? 'border-cyan-400 bg-cyan-500/20 text-cyan-300'
                         : 'border-slate-600'
@@ -450,18 +508,96 @@ export const LifeView: React.FC<LifeViewProps> = ({ snapshot, onRefresh }) => {
                   >
                     {rem.is_done === 1 && <Check className="w-3 h-3" />}
                   </span>
-                  <span
-                    className={`text-xs ${
-                      rem.is_done ? 'line-through text-slate-500' : 'text-slate-200'
-                    }`}
-                  >
-                    {rem.title}
-                  </span>
+                  <div className="min-w-0">
+                    <span
+                      className={`text-xs block truncate ${
+                        rem.is_done ? 'line-through text-slate-500' : 'text-slate-200'
+                      }`}
+                    >
+                      {rem.title}
+                    </span>
+                    {rem.trigger_time && (
+                      <span className="text-[11px] font-mono text-cyan-300/80">
+                        {rem.trigger_time.replace('T', ' ').slice(0, 16)}
+                      </span>
+                    )}
+                  </div>
                 </button>
-                <span className="text-[11px] text-slate-400">{rem.trigger_type}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[11px] text-slate-400">{rem.trigger_type}</span>
+                  <button
+                    type="button"
+                    onClick={() => void deleteReminder(rem.id)}
+                    className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                    aria-label={`Eliminar recordatorio ${rem.title}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </li>
             ))}
           </ul>
+
+          {/* Persistent Timers Manager */}
+          <div className="border-t border-sky-400/15 pt-4 space-y-3">
+            <div className="flex items-center gap-2">
+              <Timer className="w-4 h-4 text-cyan-400" />
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                Temporizadores Persistentes (Sync TV + Web)
+              </h3>
+            </div>
+            <form onSubmit={createTimer} className="grid grid-cols-12 gap-2 text-xs">
+              <input
+                type="text"
+                value={timerLabel}
+                onChange={(e) => setTimerLabel(e.target.value)}
+                placeholder="Etiqueta (ej: Repaso Física)"
+                className="col-span-6 rounded-lg border border-sky-400/20 bg-slate-950/70 px-3 py-2 text-slate-100"
+              />
+              <input
+                type="number"
+                min={1}
+                max={480}
+                value={timerMinutes}
+                onChange={(e) => setTimerMinutes(Number(e.target.value))}
+                className="col-span-3 rounded-lg border border-sky-400/20 bg-slate-950/70 px-2.5 py-2 font-mono text-slate-100 text-right"
+              />
+              <button
+                type="submit"
+                className="col-span-3 rounded-lg bg-blue-600 px-2.5 py-2 font-medium text-white hover:bg-blue-500 cursor-pointer"
+              >
+                Iniciar
+              </button>
+            </form>
+
+            {snapshot.timers.length === 0 ? (
+              <p className="text-xs text-slate-500">Sin temporizadores guardados.</p>
+            ) : (
+              <ul className="divide-y divide-sky-400/10 max-h-40 overflow-y-auto text-xs">
+                {snapshot.timers.map((t) => (
+                  <li key={t.id} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-slate-200 truncate">{t.label}</p>
+                      <p className="text-[11px] text-slate-500">{t.status}</p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-sm font-semibold text-cyan-300 tabular-nums">
+                        {t.status === 'running' ? formatTimerRemaining(t.target_epoch_ms) : 'Finalizado'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void deleteTimer(t.id)}
+                        className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                        aria-label={`Eliminar temporizador ${t.label}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           <div className="border-t border-sky-400/15 pt-3 space-y-2">
             <div className="flex items-center gap-2 text-xs font-medium text-cyan-300">

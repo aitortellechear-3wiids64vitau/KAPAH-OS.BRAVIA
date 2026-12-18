@@ -1,5 +1,7 @@
+import dgram from 'node:dgram';
 import {
   db,
+  getBraviaSchedule,
   getSystemFlags,
   getTransitConfig,
   listActivities,
@@ -10,13 +12,18 @@ import {
   listMemories,
   listReminders,
   listRoutines,
+  listStudyExams,
+  listStudySessions,
   listTasks,
+  listTimers,
   listTransitSchedules,
+  listUnavailableDays,
   logActivity,
   setSystemFlag,
+  updateBraviaSchedule,
 } from './db.ts';
 import { getTransitLiveStatus } from './transit.ts';
-import { getConnectedClientCount } from './ws.ts';
+import { broadcastEvent, getConnectedClientCount } from './ws.ts';
 import type {
   IntegrationModuleInfo,
   IntegrationStatus,
@@ -40,16 +47,18 @@ export function getIntegrationStatuses(): IntegrationModuleInfo[] {
   const hasBravia =
     isEnvConfigured(process.env.SONY_BRAVIA_IP) &&
     isEnvConfigured(process.env.SONY_BRAVIA_PSK);
+  const hasBraviaMac =
+    isEnvConfigured(process.env.SONY_BRAVIA_MAC) || Boolean(getBraviaSchedule().mac_address.trim());
   const hasAppleSecret = isEnvConfigured(process.env.APPLE_SHORTCUT_SECRET);
 
   return [
     {
       id: 'kapah-core',
-      name: 'KAPAH Core & SQLite',
+      name: 'KAPAH Core & SQLite (Cloud-First)',
       category: 'Núcleo',
       status: 'FUNCIONANDO',
-      summary: 'Base de datos SQLite local (kapah.db) y API REST operativas.',
-      requirements: 'Activo automáticamente en el servidor.',
+      summary: 'Servidor remoto independiente del MacBook, SQLite persistente y API REST operativas.',
+      requirements: 'La Sony Bravia se conecta directamente al backend cloud sin depender del Mac.',
     },
     {
       id: 'kapah-ws',
@@ -65,9 +74,77 @@ export function getIntegrationStatuses(): IntegrationModuleInfo[] {
       category: 'Inteligencia Artificial',
       status: hasGemini ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
       summary: hasGemini
-        ? 'Asistente multimodal, herramientas sobre SQLite y síntesis de voz activos.'
+        ? 'Asistente multimodal, temporizadores, estudio, EMT Madrid y TTS activos.'
         : 'Falta GEMINI_API_KEY en el entorno del servidor.',
-      requirements: 'Configurar GEMINI_API_KEY en Settings > Secrets o .env.',
+      requirements: 'Configurar GEMINI_API_KEY en Settings > Secrets o .env del servidor.',
+    },
+    {
+      id: 'kapah-transit',
+      name: 'KAPAH Transit (EMT Madrid · Parada 5255 / L174)',
+      category: 'Transporte',
+      status:
+        isEnvConfigured(process.env.EMT_CLIENT_ID) && isEnvConfigured(process.env.EMT_PASS_KEY)
+          ? 'FUNCIONANDO'
+          : 'PENDIENTE DE CONFIGURACIÓN',
+      summary:
+        isEnvConfigured(process.env.EMT_CLIENT_ID) && isEnvConfigured(process.env.EMT_PASS_KEY)
+          ? 'Cliente oficial EMT Madrid MobilityLabs v2 activo para parada 5255 (Línea 174).'
+          : 'Parada 5255 (L174) preconfigurada; faltan EMT_CLIENT_ID y EMT_PASS_KEY para tiempo real.',
+      requirements: 'Configurar EMT_CLIENT_ID y EMT_PASS_KEY en el servidor remoto.',
+    },
+    {
+      id: 'sony-bravia-control',
+      name: 'Sony Bravia KD-32W800 (Control IP + Horario L-V 07:15/08:00)',
+      category: 'Domótica',
+      status: hasBravia ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
+      summary: hasBravia
+        ? `Control IP activo${hasBraviaMac ? ' + MAC Wake-on-LAN lista' : ' (añade MAC para Wake-on-LAN)'}.`
+        : 'Requiere SONY_BRAVIA_IP, SONY_BRAVIA_PSK y MAC/Inicio remoto para encendido 07:15 L-V.',
+      requirements: 'Activar Control IP e Inicio remoto en la KD-32W800 (o puente Home Assistant/CEC).',
+    },
+    {
+      id: 'sony-bravia-video',
+      name: 'Sony Bravia API (Captura directa de imagen)',
+      category: 'Pantalla',
+      status: 'NO COMPATIBLE',
+      summary: 'La API oficial de Sony Bravia no transmite fotogramas de vídeo ni imagen de pantalla.',
+      requirements: 'Usar capturadora HDMI externa conectada al Mac para analizar fuentes HDMI.',
+    },
+    {
+      id: 'kapah-study',
+      name: 'Planificador Inteligente de Estudio',
+      category: 'Organización',
+      status: 'FUNCIONANDO',
+      summary: 'Cálculo automático de horas por dificultad, reparto equilibrado y reajuste dinámico.',
+      requirements: 'Sincronizado automáticamente entre el Centro Web y la Sony Bravia.',
+    },
+    {
+      id: 'home-assistant',
+      name: 'Home Assistant',
+      category: 'Domótica',
+      status: hasHA ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
+      summary: hasHA
+        ? 'Conectado al servidor Home Assistant configurado.'
+        : 'Falta HOME_ASSISTANT_URL y HOME_ASSISTANT_TOKEN.',
+      requirements: 'Crear Long-Lived Access Token en Home Assistant y añadirlo al servidor.',
+    },
+    {
+      id: 'amazon-echo-dot',
+      name: 'Amazon Echo Dot 4 (Alexa Oficial)',
+      category: 'Domótica / Voz',
+      status: isEnvConfigured(process.env.ALEXA_WEBHOOK_SECRET)
+        ? 'FUNCIONANDO'
+        : 'PENDIENTE DE CONFIGURACIÓN',
+      summary: 'Conserva firmware oficial Alexa intacto. Skill ASK (/api/integrations/alexa/skill) lista para rutinas, bus 174 y estudio.',
+      requirements: 'Vincular Skill privada en Alexa Developer Console o rutina Home Assistant.',
+    },
+    {
+      id: 'apple-ecosystem',
+      name: 'Apple Calendar, Reminders y Modos de Concentración',
+      category: 'Ecosistema Apple',
+      status: hasAppleSecret ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
+      summary: 'Importación .ics con deduplicación operativa; webhook de Atajos iOS/macOS listo.',
+      requirements: 'Definir APPLE_SHORTCUT_SECRET y crear Atajo en iPhone 16 Plus / Mac.',
     },
     {
       id: 'kapah-mobile',
@@ -82,116 +159,8 @@ export function getIntegrationStatuses(): IntegrationModuleInfo[] {
       name: 'KAPAH Vision (Webcam USB Local)',
       category: 'Visión',
       status: 'FUNCIONANDO',
-      summary: 'Procesamiento local en navegador sin grabación ni subida permanente; requiere permiso de cámara.',
-      requirements: 'Reconocimiento biométrico facial avanzado pendiente de agente local en Mac M1.',
-    },
-    {
-      id: 'kapah-screen-mac',
-      name: 'KAPAH Screen (MacBook Pro M1 Pro)',
-      category: 'Pantalla',
-      status: 'FUNCIONANDO',
-      summary: 'Captura de ventana/pantalla autorizada vía getDisplayMedia + análisis multimodal.',
-      requirements: 'Captura continua en segundo plano sin diálogo web requiere agente nativo macOS.',
-    },
-    {
-      id: 'kapah-screen-ios',
-      name: 'Captura de pantalla directa en iOS Safari',
-      category: 'Pantalla',
-      status: 'NO COMPATIBLE',
-      summary: 'iOS Safari no expone getDisplayMedia para capturar otras apps en segundo plano.',
-      requirements: 'Usar subida manual de capturas o Atajos de iOS.',
-    },
-    {
-      id: 'sony-bravia-control',
-      name: 'Sony Bravia KD-32W800 (Control IP)',
-      category: 'Domótica',
-      status: hasBravia ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
-      summary: hasBravia
-        ? 'Puente IP REST/JSON-RPC configurado para encendido, volumen y fuentes HDMI.'
-        : 'Falta SONY_BRAVIA_IP y SONY_BRAVIA_PSK (o puente Home Assistant).',
-      requirements: 'Activar Control IP en Ajustes de red de la Sony Bravia y añadir variables en .env.',
-    },
-    {
-      id: 'sony-bravia-video',
-      name: 'Sony Bravia API (Captura directa de imagen)',
-      category: 'Pantalla',
-      status: 'NO COMPATIBLE',
-      summary: 'La API oficial de Sony Bravia no transmite fotogramas de vídeo ni imagen de pantalla.',
-      requirements: 'Usar capturadora HDMI externa conectada al Mac para analizar fuentes HDMI.',
-    },
-    {
-      id: 'xbox-stockfish',
-      name: 'Xbox Series S + Capturadora HDMI + Stockfish',
-      category: 'Juegos / Pantalla',
-      status: 'PENDIENTE DE CONFIGURACIÓN',
-      summary: 'Análisis de capturas e interfaces Xbox operativo vía imagen; motor local Stockfish requiere binario en Mac M1.',
-      requirements: 'Conectar capturadora HDMI USB y ejecutar python-backend con brew install stockfish.',
-    },
-    {
-      id: 'home-assistant',
-      name: 'Home Assistant',
-      category: 'Domótica',
-      status: hasHA ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
-      summary: hasHA
-        ? 'Conectado al servidor Home Assistant configurado.'
-        : 'Falta HOME_ASSISTANT_URL y HOME_ASSISTANT_TOKEN.',
-      requirements: 'Crear Long-Lived Access Token en Home Assistant y añadirlo a .env.',
-    },
-    {
-      id: 'amazon-echo-dot',
-      name: 'Amazon Echo Dot 4 (Alexa)',
-      category: 'Domótica',
-      status: hasHA ? 'PENDIENTE DE CONFIGURACIÓN' : 'PENDIENTE DE CONFIGURACIÓN',
-      summary: 'Se integra a través de Home Assistant (Alexa Media Player) o webhook de rutinas Alexa.',
-      requirements: 'Vincular cuenta Alexa en Home Assistant o crear rutina con llamada webhook.',
-    },
-    {
-      id: 'apple-ecosystem',
-      name: 'Apple Calendar, Reminders y Modos de Concentración',
-      category: 'Ecosistema Apple',
-      status: hasAppleSecret ? 'FUNCIONANDO' : 'PENDIENTE DE CONFIGURACIÓN',
-      summary: 'Importación .ics con deduplicación operativa; webhook de Atajos iOS/macOS listo.',
-      requirements: 'Definir APPLE_SHORTCUT_SECRET y crear Atajo en iPhone 16 Plus / Mac.',
-    },
-    {
-      id: 'kapah-transit',
-      name: 'KAPAH Transit (EMT Madrid / GTFS)',
-      category: 'Transporte',
-      status:
-        isEnvConfigured(process.env.EMT_CLIENT_ID) && isEnvConfigured(process.env.EMT_PASS_KEY)
-          ? 'FUNCIONANDO'
-          : 'PENDIENTE DE CONFIGURACIÓN',
-      summary:
-        isEnvConfigured(process.env.EMT_CLIENT_ID) && isEnvConfigured(process.env.EMT_PASS_KEY)
-          ? 'Cliente oficial EMT Madrid MobilityLabs v2 activo.'
-          : 'Requiere EMT_CLIENT_ID y EMT_PASS_KEY para tiempo real (admite horarios programados locales).',
-      requirements: 'Configurar parada habitual y credenciales EMT Madrid en .env.',
-    },
-    {
-      id: 'kapah-tv-apk',
-      name: 'KAPAH TV APK (Sony Bravia KD-32W800)',
-      category: 'Televisión Android TV',
-      status: 'PENDIENTE DE CONFIGURACIÓN',
-      summary: 'Proyecto Kotlin Android TV nativo generado en /tv-display/android-tv; pendiente de compilación y prueba en KD-32W800 real.',
-      requirements: 'Compilar APK con Android Studio/Gradle, instalar en KD-32W800 y verificar arranque automático.',
-    },
-    {
-      id: 'bravia-rmf-tx520e',
-      name: 'Botón Prime Video Mando RMF-TX520E',
-      category: 'Televisión Android TV',
-      status: 'PENDIENTE DE CONFIGURACIÓN',
-      summary: 'Servicio de Accesibilidad sin root preparado para inspeccionar scancodes; pendiente de verificación física en KD-32W800.',
-      requirements: 'Comprobar en el televisor real si el firmware permite distinguir el código del botón Prime Video sin intercepción previa del sistema.',
-    },
-    {
-      id: 'alexa-official-skill',
-      name: 'Alexa Oficial (Echo Dot 4 Skill & Webhook)',
-      category: 'Domótica / Voz',
-      status: isEnvConfigured(process.env.ALEXA_WEBHOOK_SECRET)
-        ? 'FUNCIONANDO'
-        : 'PENDIENTE DE CONFIGURACIÓN',
-      summary: 'Conserva Alexa oficial intacta en Echo Dot 4. Endpoint ASK /api/integrations/alexa/skill operativo.',
-      requirements: 'Desplegar Skill privada en Alexa Developer Console o rutina Home Assistant sin usar el micrófono del Echo como mic genérico.',
+      summary: 'Procesamiento local sin grabación ni subida permanente; requiere cámara USB conectada y permiso explícito.',
+      requirements: 'La Sony Bravia KD-32W800 no integra cámara propia; requiere webcam USB UVC.',
     },
   ];
 }
@@ -209,7 +178,7 @@ export function syncDeviceStatusesWithEnv(): void {
     : 'PENDIENTE DE CONFIGURACIÓN';
   const braviaReason = hasBravia
     ? 'Control IP directo configurado hacia Sony Bravia KD-32W800.'
-    : 'Requiere SONY_BRAVIA_IP y SONY_BRAVIA_PSK en .env o puente Home Assistant.';
+    : 'Requiere SONY_BRAVIA_IP y SONY_BRAVIA_PSK (y Wake-on-LAN/Inicio remoto para encendido 07:15 L-V).';
 
   db.prepare(
     'UPDATE devices SET integration_status = ?, status_reason = ? WHERE slug = ?'
@@ -226,6 +195,37 @@ export function syncDeviceStatusesWithEnv(): void {
   }
 }
 
+export async function sendWakeOnLan(macAddress: string): Promise<{ ok: boolean; detail: string }> {
+  const cleanHex = macAddress.trim().replace(/[^a-fA-F0-9]/g, '');
+  if (cleanHex.length !== 12) {
+    return { ok: false, detail: 'Dirección MAC inválida para Wake-on-LAN (ej. AA:BB:CC:DD:EE:FF).' };
+  }
+  const macBytes = Buffer.from(cleanHex, 'hex');
+  const packet = Buffer.alloc(6 + 16 * 6, 0xff);
+  for (let i = 0; i < 16; i += 1) {
+    macBytes.copy(packet, 6 + i * 6);
+  }
+
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    socket.once('error', (err) => {
+      socket.close();
+      resolve({ ok: false, detail: `Error enviando Wake-on-LAN: ${err.message}` });
+    });
+    socket.bind(() => {
+      socket.setBroadcast(true);
+      socket.send(packet, 0, packet.length, 9, '255.255.255.255', (err) => {
+        socket.close();
+        if (err) {
+          resolve({ ok: false, detail: `Error broadcast Wake-on-LAN: ${err.message}` });
+        } else {
+          resolve({ ok: true, detail: `Paquete mágico Wake-on-LAN enviado a ${macAddress}.` });
+        }
+      });
+    });
+  });
+}
+
 export function buildSnapshot(): KapahSnapshot {
   syncDeviceStatusesWithEnv();
 
@@ -233,6 +233,11 @@ export function buildSnapshot(): KapahSnapshot {
   const tasks = listTasks();
   const calendarEvents = listCalendarEvents();
   const reminders = listReminders();
+  const timers = listTimers();
+  const studyExams = listStudyExams();
+  const studySessions = listStudySessions();
+  const studyUnavailableDays = listUnavailableDays();
+  const braviaSchedule = getBraviaSchedule();
   const memories = listMemories();
   const routines = listRoutines();
   const devices = listDevices();
@@ -253,12 +258,23 @@ export function buildSnapshot(): KapahSnapshot {
     e.start_time.startsWith(todayPrefix)
   ).length;
   const pendingReminders = reminders.filter((r) => r.is_done === 0).length;
+  const runningTimers = timers.filter(
+    (t) => t.status === 'running' && t.target_epoch_ms > Date.now()
+  ).length;
+  const pendingStudyToday = studySessions.filter(
+    (s) => s.session_date === todayPrefix && s.status === 'pending'
+  ).length;
 
   return {
     goals,
     tasks,
     calendarEvents,
     reminders,
+    timers,
+    studyExams,
+    studySessions,
+    studyUnavailableDays,
+    braviaSchedule,
     memories,
     routines,
     devices,
@@ -276,6 +292,8 @@ export function buildSnapshot(): KapahSnapshot {
       avgGoalProgress,
       upcomingEventsToday,
       pendingReminders,
+      runningTimers,
+      pendingStudyToday,
       connectedClients: getConnectedClientCount(),
     },
   };
@@ -306,7 +324,7 @@ export async function handleAlexaSkillRequest(body: {
     const pending = listTasks().filter((t) => t.status !== 'completed').length;
     logActivity('ALEXA SKILL', 'Alexa activó KAPAH', `${pending} tareas pendientes`);
     return buildAskResponse(
-      `Hola ${flags.operatorName}, KAPAH está activo. Tienes ${pending} tareas pendientes. Puedes pedirme consultar tu rutina, activar modo descanso o preguntar por el próximo autobús.`,
+      `Hola ${flags.operatorName}, KAPAH está activo. Tienes ${pending} tareas pendientes. Puedes pedirme consultar tu rutina, tu estudio de hoy, activar modo descanso o preguntar por el bus 174.`,
       false
     );
   }
@@ -325,28 +343,34 @@ export async function handleAlexaSkillRequest(body: {
   if (intentName === 'RoutineQueryIntent') {
     const pendingTasks = listTasks().filter((t) => t.status !== 'completed').slice(0, 3);
     const todayPrefix = new Date().toISOString().slice(0, 10);
-    const todayEvents = listCalendarEvents().filter((e) => e.start_time.startsWith(todayPrefix));
+    const todayStudy = listStudySessions().filter(
+      (s) => s.session_date === todayPrefix && s.status === 'pending'
+    );
     const taskNames = pendingTasks.map((t) => t.title).join(', ');
+    const studyPart =
+      todayStudy.length > 0
+        ? ` En estudio tienes ${todayStudy[0].subject}: ${todayStudy[0].topic}.`
+        : '';
     return buildAskResponse(
-      `Tienes ${todayEvents.length} evento en agenda hoy y ${pendingTasks.length} tareas prioritarias: ${taskNames || 'ninguna pendiente'}.`
+      `Tienes ${pendingTasks.length} tareas prioritarias: ${taskNames || 'ninguna pendiente'}.${studyPart}`
     );
   }
 
   if (intentName === 'NextBusIntent') {
-    const transit = await getTransitLiveStatus();
+    const transit = await getTransitLiveStatus({ stopId: '5255', lineFilter: '174' });
     const first = transit.departures[0];
     if (!first) {
       return buildAskResponse(
-        'Tu parada habitual en KAPAH Transit aún no tiene salidas disponibles o está pendiente de configuración.'
+        'La parada 5255 para la línea 174 no tiene llegadas disponibles ahora o faltan las credenciales de EMT Madrid en el servidor.'
       );
     }
     if (first.isRealtime && first.estimateMinutes !== null) {
       return buildAskResponse(
-        `Tu próximo autobús, línea ${first.line} hacia ${first.destination}, sale en ${first.estimateMinutes} minutos.`
+        `Tu próximo autobús 174 en la parada 5255 hacia ${first.destination} sale en ${first.estimateMinutes} minutos.`
       );
     }
     return buildAskResponse(
-      `Sin datos en tiempo real; según el horario programado, la línea ${first.line} sale a las ${first.scheduledTime}.`
+      `Sin tiempo real de EMT; según horario programado, la línea ${first.line} sale a las ${first.scheduledTime}.`
     );
   }
 
@@ -363,7 +387,7 @@ export async function handleAlexaSkillRequest(body: {
   }
 
   return buildAskResponse(
-    'Comando recibido en KAPAH. Puedes decir: activa modo descanso, consulta mi rutina o cuándo pasa el autobús.'
+    'Comando recibido en KAPAH. Puedes decir: activa modo descanso, consulta mi rutina o cuánto le falta al bus 174.'
   );
 }
 
@@ -374,17 +398,22 @@ export async function controlSonyBravia(command: {
 }): Promise<{ ok: boolean; configured: boolean; message: string }> {
   const ip = process.env.SONY_BRAVIA_IP?.trim();
   const psk = process.env.SONY_BRAVIA_PSK?.trim();
+  const mac = process.env.SONY_BRAVIA_MAC?.trim() || getBraviaSchedule().mac_address.trim();
+
+  if (command.action === 'power_on' && mac) {
+    const wol = await sendWakeOnLan(mac);
+    logActivity('KAPAH HOME', 'Bravia Wake-on-LAN', wol.detail, wol.ok ? 'info' : 'warn');
+  }
 
   if (!ip || !psk) {
     return {
       ok: false,
       configured: false,
       message:
-        'Sony Bravia KD-32W800 está PENDIENTE DE CONFIGURACIÓN (faltan SONY_BRAVIA_IP y SONY_BRAVIA_PSK en .env).',
+        'Sony Bravia KD-32W800 está PENDIENTE DE CONFIGURACIÓN (faltan SONY_BRAVIA_IP y SONY_BRAVIA_PSK en el servidor). Si el televisor está en red doméstica distinta al servidor cloud, usa Home Assistant o Wake-on-LAN local desde la app TV.',
     };
   }
 
-  // Validate IP/hostname safely to prevent arbitrary URL scheme injection
   const cleanHost = ip.replace(/^https?:\/\//, '').split('/')[0];
   if (!/^[a-zA-Z0-9.-]+(:\d+)?$/.test(cleanHost)) {
     return { ok: false, configured: false, message: 'SONY_BRAVIA_IP no tiene un formato de host válido.' };
@@ -432,6 +461,7 @@ export async function controlSonyBravia(command: {
     });
 
     if (!resp.ok) {
+      logActivity('KAPAH HOME', 'Error Sony Bravia HTTP', `HTTP ${resp.status} en ${command.action}`, 'error');
       return {
         ok: false,
         configured: true,
@@ -462,12 +492,88 @@ export async function controlSonyBravia(command: {
     logActivity('KAPAH HOME', `Bravia: ${command.action}`, 'Comando enviado correctamente a KD-32W800.');
     return { ok: true, configured: true, message: 'Comando ejecutado en Sony Bravia KD-32W800.' };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Timeout';
+    logActivity('KAPAH HOME', 'Error alcanzando Sony Bravia', `${cleanHost}: ${errMsg}`, 'error');
     return {
       ok: false,
       configured: true,
-      message: `No se pudo alcanzar Sony Bravia en ${cleanHost}: ${err instanceof Error ? err.message : 'Timeout'}`,
+      message: `No se pudo alcanzar Sony Bravia en ${cleanHost}: ${errMsg}`,
     };
   }
+}
+
+let lastOnRunDate = '';
+let lastOffRunDate = '';
+let braviaSchedulerTimer: ReturnType<typeof setInterval> | null = null;
+
+export async function runBraviaScheduleTick(forceTestAction?: 'power_on' | 'power_off'): Promise<{
+  evaluatedAt: string;
+  actionTaken: string;
+  detail: string;
+}> {
+  const sched = getBraviaSchedule();
+  const now = new Date();
+  const madridParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Madrid',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const partMap = Object.fromEntries(madridParts.map((p) => [p.type, p.value]));
+  const dateKey = `${partMap.year}-${partMap.month}-${partMap.day}`;
+  const timeKey = `${partMap.hour}:${partMap.minute}`;
+  const weekday = (partMap.weekday || '').toLowerCase();
+  const isWeekend = weekday.startsWith('sat') || weekday.startsWith('sun');
+
+  if (!forceTestAction) {
+    if (!sched.enabled) {
+      return { evaluatedAt: now.toISOString(), actionTaken: 'none', detail: 'Programación desactivada.' };
+    }
+    if (sched.weekdays_only && isWeekend) {
+      return { evaluatedAt: now.toISOString(), actionTaken: 'skipped_weekend', detail: 'Fin de semana omitido (solo L-V).' };
+    }
+  }
+
+  let triggered: 'power_on' | 'power_off' | null = forceTestAction ?? null;
+  if (!triggered) {
+    if (timeKey === sched.power_on_time && lastOnRunDate !== dateKey) {
+      triggered = 'power_on';
+      lastOnRunDate = dateKey;
+    } else if (timeKey === sched.power_off_time && lastOffRunDate !== dateKey) {
+      triggered = 'power_off';
+      lastOffRunDate = dateKey;
+    }
+  }
+
+  if (!triggered) {
+    return { evaluatedAt: now.toISOString(), actionTaken: 'none', detail: `En espera (${timeKey} Madrid).` };
+  }
+
+  const outcome = await controlSonyBravia({ action: triggered });
+  const summary = `${dateKey} ${timeKey} · ${triggered}: ${outcome.message}`;
+  updateBraviaSchedule({ last_run_summary: summary });
+  logActivity('AUTOMATIZACIÓN TV', `Programación ${triggered}`, summary, outcome.ok ? 'info' : 'warn');
+  broadcastEvent('state:changed', { entity: 'bravia_schedule' });
+
+  return {
+    evaluatedAt: now.toISOString(),
+    actionTaken: triggered,
+    detail: outcome.message,
+  };
+}
+
+export function startBraviaScheduler(): void {
+  if (braviaSchedulerTimer) return;
+  braviaSchedulerTimer = setInterval(() => {
+    void runBraviaScheduleTick().catch((err) => {
+      console.error('Bravia scheduler error:', err);
+    });
+  }, 45_000);
 }
 
 export async function queryHomeAssistantStates(): Promise<{
@@ -565,7 +671,10 @@ export async function executeRoutine(routine: Routine): Promise<{
       const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
       const events = listCalendarEvents().filter((e) => e.start_time.startsWith(tomorrow));
       const pending = listTasks().filter((t) => t.status !== 'completed');
-      tomorrowSummary = `Resumen para ${tomorrow}: ${events.length} evento(s) en agenda y ${pending.length} tarea(s) pendiente(s).`;
+      const studyTomorrow = listStudySessions().filter(
+        (s) => s.session_date === tomorrow && s.status === 'pending'
+      );
+      tomorrowSummary = `Resumen para ${tomorrow}: ${events.length} evento(s), ${pending.length} tarea(s) y ${studyTomorrow.length} sesión(es) de estudio.`;
       results.push({
         label: action.label,
         status: 'ejecutado',

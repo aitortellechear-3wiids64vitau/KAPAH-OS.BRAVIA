@@ -5,6 +5,8 @@ export type IntegrationStatus =
 
 export type ViewportMode = 'auto' | 'tv' | 'mobile';
 
+export type FreeAiProviderId = 'groq' | 'gemini' | 'openrouter' | 'mistral';
+
 export interface Goal {
   id: number;
   title: string;
@@ -53,6 +55,62 @@ export interface Reminder {
   source: string;
   external_id: string | null;
   created_at: string;
+}
+
+export interface TimerItem {
+  id: number;
+  label: string;
+  duration_seconds: number;
+  target_epoch_ms: number;
+  status: 'running' | 'completed' | 'cancelled';
+  created_at: string;
+}
+
+export type StudyDifficulty = 'baja' | 'media' | 'alta';
+
+export interface StudyTopic {
+  name: string;
+  difficulty: StudyDifficulty;
+}
+
+export interface StudyExam {
+  id: number;
+  subject: string;
+  exam_date: string;
+  difficulty: StudyDifficulty;
+  topics: StudyTopic[];
+  total_recommended_hours: number;
+  explanation: string;
+  created_at: string;
+}
+
+export interface StudySession {
+  id: number;
+  exam_id: number;
+  subject: string;
+  session_date: string;
+  topic: string;
+  duration_minutes: number;
+  is_review: number;
+  status: 'pending' | 'completed' | 'skipped';
+  notes: string;
+  created_at: string;
+}
+
+export interface StudyUnavailableDay {
+  day_date: string;
+  reason: string;
+}
+
+export interface BraviaScheduleConfig {
+  id: number;
+  enabled: number;
+  power_on_time: string;
+  power_off_time: string;
+  weekdays_only: number;
+  mac_address: string;
+  last_run_summary: string;
+  updated_at: string;
 }
 
 export interface MemoryItem {
@@ -115,6 +173,7 @@ export interface ActivityLog {
   module: string;
   action: string;
   detail: string;
+  level: 'info' | 'warn' | 'error';
   created_at: string;
 }
 
@@ -136,7 +195,7 @@ export interface SystemStateFlags {
   wakeWord: string;
   voiceFirstEnabled: boolean;
   voicePrivacyPaused: boolean;
-  aiProvider: 'gemini' | 'groq' | 'openrouter';
+  aiProvider: FreeAiProviderId;
   aiModel: string;
   briefTvReplies: boolean;
   rememberPreferences: boolean;
@@ -158,18 +217,33 @@ export interface WeatherSummary {
   error?: string;
 }
 
+export interface AiProviderStatusItem {
+  id: FreeAiProviderId;
+  name: string;
+  configured: boolean;
+  freeTierInfo: string;
+  rateLimits: string;
+  requiresCard: boolean;
+  cooldownUntil: string | null;
+  requestsToday: number;
+  lastError: string | null;
+  models: string[];
+}
+
 export interface AiCapabilitiesStatus {
-  activeProvider: 'gemini' | 'groq' | 'openrouter';
+  activeProvider: FreeAiProviderId;
   activeModel: string;
   briefTvReplies: boolean;
   rememberPreferences: boolean;
-  providers: Array<{
-    id: 'gemini' | 'groq' | 'openrouter';
-    name: string;
-    configured: boolean;
-    freeTierInfo: string;
-    models: string[];
-  }>;
+  economicGuardActive: boolean;
+  economicGuardNote: string;
+  failoverOrder: FreeAiProviderId[];
+  summaryInfo: {
+    hasSummary: boolean;
+    summarizedCount: number;
+    updatedAt: string | null;
+  };
+  providers: AiProviderStatusItem[];
 }
 
 export interface TransitConfig {
@@ -229,6 +303,11 @@ export interface KapahSnapshot {
   tasks: Task[];
   calendarEvents: CalendarEvent[];
   reminders: Reminder[];
+  timers: TimerItem[];
+  studyExams: StudyExam[];
+  studySessions: StudySession[];
+  studyUnavailableDays: StudyUnavailableDay[];
+  braviaSchedule: BraviaScheduleConfig;
   memories: MemoryItem[];
   routines: Routine[];
   devices: DeviceRecord[];
@@ -246,7 +325,8 @@ export interface KapahSnapshot {
     avgGoalProgress: number;
     upcomingEventsToday: number;
     pendingReminders: number;
+    runningTimers: number;
+    pendingStudyToday: number;
     connectedClients: number;
   };
 }
-

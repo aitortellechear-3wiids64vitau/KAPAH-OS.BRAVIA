@@ -15,6 +15,7 @@ coverage/
 *.db
 *.db-shm
 *.db-wal
+*.corrupt.*
 python-backend/.venv/
 python-backend/__pycache__/
 macos-app/.build/

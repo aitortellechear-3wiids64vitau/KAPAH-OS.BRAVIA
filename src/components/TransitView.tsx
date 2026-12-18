@@ -21,12 +21,14 @@ export const TransitView: React.FC<TransitViewProps> = ({
   const [provider, setProvider] = useState<'emt_madrid' | 'gtfs_feed' | 'manual_schedule'>(
     snapshot.transitConfig.provider || 'emt_madrid'
   );
-  const [stopId, setStopId] = useState(snapshot.transitConfig.stop_id || '');
-  const [stopName, setStopName] = useState(snapshot.transitConfig.stop_name || '');
-  const [favLines, setFavLines] = useState(snapshot.transitConfig.favorite_lines || '');
+  const [stopId, setStopId] = useState(snapshot.transitConfig.stop_id || '5255');
+  const [stopName, setStopName] = useState(
+    snapshot.transitConfig.stop_name || 'Parada 5255 · Línea 174'
+  );
+  const [favLines, setFavLines] = useState(snapshot.transitConfig.favorite_lines || '174');
   const [destination, setDestination] = useState(snapshot.transitConfig.destination || '');
   const [morningTime, setMorningTime] = useState(
-    snapshot.transitConfig.morning_departure_time || '08:15'
+    snapshot.transitConfig.morning_departure_time || '07:15'
   );
   const [gtfsUrl, setGtfsUrl] = useState(snapshot.transitConfig.gtfs_url || '');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -124,7 +126,8 @@ export const TransitView: React.FC<TransitViewProps> = ({
                 KAPAH Transit · Próximas Salidas ({city})
               </h2>
               <p className="text-xs text-slate-400">
-                {stopName || (stopId ? `Parada ${stopId}` : 'Parada habitual sin configurar')} · Hora habitual {morningTime}
+                {stopName || `Parada ${stopId || '5255'}`} · Línea {favLines || '174'} · Hora habitual{' '}
+                <span className="font-mono tabular-nums">{morningTime}</span>
               </p>
             </div>
           </div>
@@ -137,7 +140,7 @@ export const TransitView: React.FC<TransitViewProps> = ({
                 onClick={() => void onSpeakText(buildMorningSpeech())}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
               >
-                <Volume2 className="w-3.5 h-3.5" /> Leer resumen matinal
+                <Volume2 className="w-3.5 h-3.5" /> ¿Cuánto le falta al 174?
               </button>
             )}
             <button
@@ -152,8 +155,11 @@ export const TransitView: React.FC<TransitViewProps> = ({
         </div>
 
         {live && (
-          <div className="rounded-lg border border-sky-400/20 bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-300">
-            {live.statusMessage}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/20 bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-300">
+            <span>{live.statusMessage}</span>
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+              Última consulta: {live.lastCheckedAt.slice(11, 19)} UTC
+            </span>
           </div>
         )}
 

@@ -8,13 +8,16 @@ import {
   ChevronRight,
   CloudSun,
   Cpu,
+  GraduationCap,
   MessageSquare,
   Play,
   Target,
+  Timer,
   Tv,
   VolumeX,
+  X,
 } from 'lucide-react';
-import type { KapahSnapshot, ViewportMode, WeatherSummary } from '../types/kapah';
+import type { KapahSnapshot, TransitLiveStatus, ViewportMode, WeatherSummary } from '../types/kapah';
 import { KapahCoreOrb } from './KapahCoreOrb';
 import { StatusIndicator } from './StatusIndicator';
 
@@ -34,6 +37,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [now, setNow] = useState(() => new Date());
   const [quickPrompt, setQuickPrompt] = useState('');
   const [weather, setWeather] = useState<WeatherSummary | null>(null);
+  const [transitLive, setTransitLive] = useState<TransitLiveStatus | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
@@ -41,18 +45,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, []);
 
   useEffect(() => {
-    const loadWeather = async () => {
+    const loadWeatherAndBus = async () => {
       try {
-        const res = await fetch('/api/weather');
-        if (res.ok) setWeather((await res.json()) as WeatherSummary);
+        const [wRes, tRes] = await Promise.all([
+          fetch('/api/weather'),
+          fetch('/api/transit/status'),
+        ]);
+        if (wRes.ok) setWeather((await wRes.json()) as WeatherSummary);
+        if (tRes.ok) setTransitLive((await tRes.json()) as TransitLiveStatus);
       } catch {
         // Keep honest disconnected state
       }
     };
-    void loadWeather();
-    const poll = window.setInterval(() => void loadWeather(), 300_000);
+    void loadWeatherAndBus();
+    const poll = window.setInterval(() => void loadWeatherAndBus(), 60_000);
     return () => window.clearInterval(poll);
-  }, [snapshot.systemFlags.weatherCity]);
+  }, [snapshot.systemFlags.weatherCity, snapshot.transitConfig.stop_id]);
 
   const hour = now.getHours();
   const greeting =
@@ -105,6 +113,39 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setQuickPrompt('');
     onNavigate('brain');
   };
+
+  const launchQuickTimer = async (minutes: number, label: string) => {
+    await fetch('/api/timers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ minutes, label }),
+    });
+    await onRefresh();
+  };
+
+  const cancelTimer = async (id: number) => {
+    await fetch(`/api/timers/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'cancelled' }),
+    });
+    await onRefresh();
+  };
+
+  const formatCountdown = (targetMs: number) => {
+    const remSec = Math.max(0, Math.floor((targetMs - now.getTime()) / 1000));
+    const hrs = Math.floor(remSec / 3600);
+    const mins = Math.floor((remSec % 3600) / 60);
+    const secs = remSec % 60;
+    if (hrs > 0) {
+      return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  const todayDate = now.toISOString().slice(0, 10);
+  const runningTimers = snapshot.timers.filter((t) => t.status === 'running');
+  const todayStudySessions = snapshot.studySessions.filter((s) => s.session_date === todayDate);
 
   const taskCompletionPct =
     snapshot.stats.totalTasks > 0
@@ -419,31 +460,142 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
         {/* Right 5 columns: Transit, Calendar, Reminders, Quick Routines, Activity */}
         <div className="lg:col-span-5 space-y-6">
-          {/* Morning Transit Summary */}
-          <section className="hud-panel rounded-2xl p-5">
+          {/* Morning Transit Summary (Stop 5255 · Line 174) */}
+          <section className="hud-panel rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between border-b border-sky-400/15 pb-3">
               <div className="flex items-center gap-2">
                 <Bus className="w-4 h-4 text-cyan-400" />
                 <h2 className="font-display text-base font-semibold text-slate-100">
-                  Autobús Matinal ({snapshot.transitConfig.city})
+                  Autobús {snapshot.transitConfig.favorite_lines || '174'} · Parada {snapshot.transitConfig.stop_id || '5255'}
                 </h2>
               </div>
               <button
                 onClick={() => onNavigate('transit')}
                 className="inline-flex items-center gap-1 text-xs font-medium text-cyan-300 hover:text-cyan-200 cursor-pointer whitespace-nowrap"
               >
-                Configurar <ChevronRight className="w-3.5 h-3.5" />
+                Detalle <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="mt-3 text-xs text-slate-300 space-y-1">
-              <p>
-                Parada: {snapshot.transitConfig.stop_name || snapshot.transitConfig.stop_id || 'Pendiente de configurar'}
-                {snapshot.transitConfig.favorite_lines ? ` · Líneas ${snapshot.transitConfig.favorite_lines}` : ''}
-              </p>
-              <p className="text-slate-400">
-                Salida habitual: <span className="font-mono text-cyan-300">{snapshot.transitConfig.morning_departure_time}</span>
-              </p>
+            {transitLive && transitLive.departures.length > 0 ? (
+              <ul className="divide-y divide-sky-400/10 text-xs">
+                {transitLive.departures.slice(0, 3).map((dep, idx) => (
+                  <li key={`${dep.line}-${idx}`} className="py-2 flex items-center justify-between gap-2">
+                    <span className="text-slate-200 truncate">
+                      L{dep.line} · {dep.destination}
+                    </span>
+                    <span className="font-mono text-sm font-semibold text-cyan-300 tabular-nums shrink-0">
+                      {dep.isRealtime && dep.estimateMinutes !== null
+                        ? `${dep.estimateMinutes} min`
+                        : dep.scheduledTime || '--:--'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="text-xs text-slate-300 space-y-1">
+                <p>
+                  {transitLive?.statusMessage ||
+                    `Parada ${snapshot.transitConfig.stop_id || '5255'} (${snapshot.transitConfig.city})`}
+                </p>
+                <p className="text-slate-400">
+                  Salida habitual: <span className="font-mono text-cyan-300">{snapshot.transitConfig.morning_departure_time}</span>
+                </p>
+              </div>
+            )}
+          </section>
+
+          {/* Active Timers */}
+          <section className="hud-panel rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-sky-400/15 pb-3">
+              <div className="flex items-center gap-2">
+                <Timer className="w-4 h-4 text-cyan-400" />
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  Temporizadores Activos
+                </h2>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void launchQuickTimer(5, 'Temporizador 5 min')}
+                  className="rounded border border-sky-400/20 px-2 py-1 text-[11px] font-mono text-cyan-300 hover:border-cyan-400/50 cursor-pointer"
+                >
+                  +5m
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void launchQuickTimer(25, 'Bloque estudio 25 min')}
+                  className="rounded border border-sky-400/20 px-2 py-1 text-[11px] font-mono text-cyan-300 hover:border-cyan-400/50 cursor-pointer"
+                >
+                  +25m
+                </button>
+              </div>
             </div>
+
+            {runningTimers.length === 0 ? (
+              <p className="text-xs text-slate-400 py-1">
+                Sin temporizadores activos. Lánzalo por voz («Kapah, pon un temporizador de 10 minutos») o arriba.
+              </p>
+            ) : (
+              <ul className="divide-y divide-sky-400/10">
+                {runningTimers.map((timer) => (
+                  <li key={timer.id} className="py-2 flex items-center justify-between gap-2">
+                    <span className="text-sm text-slate-200 truncate">{timer.label}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-base font-semibold text-cyan-300 tabular-nums">
+                        {formatCountdown(timer.target_epoch_ms)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void cancelTimer(timer.id)}
+                        className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                        aria-label={`Cancelar ${timer.label}`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* Study Plan Today Summary */}
+          <section className="hud-panel rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-sky-400/15 pb-3">
+              <div className="flex items-center gap-2">
+                <GraduationCap className="w-4 h-4 text-cyan-400" />
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  Estudio de Hoy
+                </h2>
+              </div>
+              <button
+                onClick={() => onNavigate('study')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-cyan-300 hover:text-cyan-200 cursor-pointer whitespace-nowrap"
+              >
+                Planificador <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {todayStudySessions.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                No tienes sesiones programadas para hoy. Añade un examen en Plan Estudio para generar reparto diario.
+              </p>
+            ) : (
+              <ul className="divide-y divide-sky-400/10 text-xs">
+                {todayStudySessions.slice(0, 3).map((ses) => (
+                  <li key={ses.id} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className={`text-sm truncate ${ses.status === 'completed' ? 'line-through text-slate-500' : 'text-slate-100'}`}>
+                        {ses.topic}
+                      </p>
+                      <p className="text-slate-400">{ses.subject}</p>
+                    </div>
+                    <span className="font-mono text-cyan-300 tabular-nums shrink-0">
+                      {ses.duration_minutes} min
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
 
           {/* Calendar Panel */}

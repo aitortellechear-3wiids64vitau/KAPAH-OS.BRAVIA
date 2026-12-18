@@ -1,26 +1,63 @@
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import type {
   ActivityLog,
+  BraviaScheduleConfig,
   CalendarEvent,
   ChatMessage,
   DeviceRecord,
+  FreeAiProviderId,
   Goal,
   MemoryItem,
   Reminder,
   Routine,
   RoutineAction,
+  StudyDifficulty,
+  StudyExam,
+  StudySession,
+  StudyTopic,
+  StudyUnavailableDay,
   SystemStateFlags,
   Task,
+  TimerItem,
   TransitConfig,
   TransitSchedule,
 } from '../src/types/kapah.ts';
 
-const DB_PATH = path.resolve(process.cwd(), 'kapah.db');
-export const db = new DatabaseSync(DB_PATH);
+const DB_PATH = process.env.KAPAH_DB_PATH?.trim()
+  ? path.resolve(process.env.KAPAH_DB_PATH.trim())
+  : path.resolve(process.cwd(), 'kapah.db');
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+function openDatabaseWithRecovery(dbPath: string): DatabaseSync {
+  const tryOpen = () => {
+    const conn = new DatabaseSync(dbPath);
+    conn.exec('PRAGMA busy_timeout = 5000;');
+    conn.exec('PRAGMA journal_mode = WAL;');
+    conn.exec('PRAGMA foreign_keys = ON;');
+    return conn;
+  };
+
+  try {
+    return tryOpen();
+  } catch (err) {
+    console.warn('KAPAH SQLite recovery triggered for', dbPath, err);
+    const stamp = Date.now();
+    for (const suffix of ['', '-wal', '-shm']) {
+      const target = `${dbPath}${suffix}`;
+      if (fs.existsSync(target)) {
+        try {
+          fs.renameSync(target, `${target}.corrupt.${stamp}`);
+        } catch {
+          fs.rmSync(target, { force: true });
+        }
+      }
+    }
+    return tryOpen();
+  }
+}
+
+export const db = openDatabaseWithRecovery(DB_PATH);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS goals (
@@ -73,6 +110,54 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS timers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL,
+    target_epoch_ms INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS study_exams (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL,
+    exam_date TEXT NOT NULL,
+    difficulty TEXT NOT NULL DEFAULT 'media',
+    topics_json TEXT NOT NULL DEFAULT '[]',
+    total_recommended_hours REAL NOT NULL DEFAULT 4,
+    explanation TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS study_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exam_id INTEGER NOT NULL REFERENCES study_exams(id) ON DELETE CASCADE,
+    session_date TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL DEFAULT 45,
+    is_review INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS study_unavailable_days (
+    day_date TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT 'Día marcado como no disponible'
+  );
+
+  CREATE TABLE IF NOT EXISTS bravia_schedule (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    power_on_time TEXT NOT NULL DEFAULT '07:15',
+    power_off_time TEXT NOT NULL DEFAULT '08:00',
+    weekdays_only INTEGER NOT NULL DEFAULT 1,
+    mac_address TEXT NOT NULL DEFAULT '',
+    last_run_summary TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content TEXT NOT NULL,
@@ -112,6 +197,7 @@ db.exec(`
     module TEXT NOT NULL,
     action TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
+    level TEXT NOT NULL DEFAULT 'info',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -133,11 +219,11 @@ db.exec(`
     id INTEGER PRIMARY KEY CHECK (id = 1),
     city TEXT NOT NULL DEFAULT 'Madrid',
     provider TEXT NOT NULL DEFAULT 'emt_madrid',
-    stop_id TEXT NOT NULL DEFAULT '',
-    stop_name TEXT NOT NULL DEFAULT '',
-    favorite_lines TEXT NOT NULL DEFAULT '',
+    stop_id TEXT NOT NULL DEFAULT '5255',
+    stop_name TEXT NOT NULL DEFAULT 'Parada 5255 · Línea 174',
+    favorite_lines TEXT NOT NULL DEFAULT '174',
     destination TEXT NOT NULL DEFAULT '',
-    morning_departure_time TEXT NOT NULL DEFAULT '08:15',
+    morning_departure_time TEXT NOT NULL DEFAULT '07:45',
     gtfs_url TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -150,7 +236,31 @@ db.exec(`
     scheduled_time TEXT NOT NULL,
     days_of_week TEXT NOT NULL DEFAULT 'L-V'
   );
+
+  CREATE TABLE IF NOT EXISTS chat_summaries (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    summary_text TEXT NOT NULL DEFAULT '',
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    summarized_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS ai_provider_state (
+    provider TEXT PRIMARY KEY,
+    cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+    requests_today INTEGER NOT NULL DEFAULT 0,
+    last_reset_date TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
+
+// Schema migration for existing DBs that lacked activity_logs.level
+try {
+  db.exec("ALTER TABLE activity_logs ADD COLUMN level TEXT NOT NULL DEFAULT 'info';");
+} catch {
+  // Column already exists
+}
 
 export function seedInitialData(): void {
   const operatorName = process.env.KAPAH_OPERATOR_NAME || 'Aitor';
@@ -166,8 +276,8 @@ export function seedInitialData(): void {
     insertKv.run('wakeWord', process.env.KAPAH_WAKE_WORD || 'Kapah');
     insertKv.run('voiceFirstEnabled', 'true');
     insertKv.run('voicePrivacyPaused', 'false');
-    insertKv.run('aiProvider', 'gemini');
-    insertKv.run('aiModel', 'gemini-4-hydrogen');
+    insertKv.run('aiProvider', 'groq');
+    insertKv.run('aiModel', 'openai/gpt-oss-20b');
     insertKv.run('briefTvReplies', 'true');
     insertKv.run('rememberPreferences', 'true');
     insertKv.run('weatherCity', process.env.KAPAH_WEATHER_CITY || 'Madrid');
@@ -178,8 +288,8 @@ export function seedInitialData(): void {
     ensureKv.run('wakeWord', process.env.KAPAH_WAKE_WORD || 'Kapah');
     ensureKv.run('voiceFirstEnabled', 'true');
     ensureKv.run('voicePrivacyPaused', 'false');
-    ensureKv.run('aiProvider', 'gemini');
-    ensureKv.run('aiModel', 'gemini-4-hydrogen');
+    ensureKv.run('aiProvider', 'groq');
+    ensureKv.run('aiModel', 'openai/gpt-oss-20b');
     ensureKv.run('briefTvReplies', 'true');
     ensureKv.run('rememberPreferences', 'true');
     ensureKv.run('weatherCity', process.env.KAPAH_WEATHER_CITY || 'Madrid');
@@ -187,10 +297,41 @@ export function seedInitialData(): void {
     ensureKv.run('weatherLon', process.env.KAPAH_WEATHER_LON || '-3.7038');
   }
 
+  // Upgrade deprecated/retired Groq or OpenRouter model IDs cleanly
+  db.prepare(
+    "UPDATE system_kv SET value = 'openai/gpt-oss-20b' WHERE key = 'aiModel' AND value IN ('llama-3.3-70b-versatile', 'llama-3.1-8b-instant')"
+  ).run();
+  db.prepare(
+    "UPDATE system_kv SET value = 'openrouter/free' WHERE key = 'aiModel' AND value IN ('meta-llama/llama-3.3-70b-instruct:free', 'google/gemma-3-27b-it:free')"
+  ).run();
+  db.prepare("INSERT OR IGNORE INTO chat_summaries (id, summary_text, last_message_id, summarized_count) VALUES (1, '', 0, 0)").run();
+
   db.prepare(
     `INSERT OR IGNORE INTO transit_config (id, city, provider, stop_id, stop_name, favorite_lines, destination, morning_departure_time, gtfs_url)
-     VALUES (1, 'Madrid', 'emt_madrid', '', '', '', '', '08:15', '')`
+     VALUES (1, 'Madrid', 'emt_madrid', '5255', 'Parada 5255 · Línea 174', '174', '', '07:45', '')`
   ).run();
+
+  // Upgrade legacy blank transit config automatically to Madrid 5255 / 174
+  const existingTransit = db
+    .prepare('SELECT stop_id, favorite_lines FROM transit_config WHERE id = 1')
+    .get() as { stop_id: string; favorite_lines: string } | undefined;
+  if (existingTransit && !existingTransit.stop_id.trim()) {
+    db.prepare(
+      `UPDATE transit_config
+       SET city = 'Madrid',
+           provider = 'emt_madrid',
+           stop_id = '5255',
+           stop_name = 'Parada 5255 · Línea 174',
+           favorite_lines = CASE WHEN trim(favorite_lines) = '' THEN '174' ELSE favorite_lines END,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    ).run();
+  }
+
+  db.prepare(
+    `INSERT OR IGNORE INTO bravia_schedule (id, enabled, power_on_time, power_off_time, weekdays_only, mac_address, last_run_summary)
+     VALUES (1, 1, '07:15', '08:00', 1, ?, 'Programación L-V lista (07:15 encendido / 08:00 apagado).')`
+  ).run(process.env.SONY_BRAVIA_MAC?.trim() || '');
 
   const deviceCount = db.prepare('SELECT COUNT(*) as c FROM devices').get() as { c: number };
   if (deviceCount.c === 0) {
@@ -205,10 +346,10 @@ export function seedInitialData(): void {
       'macbook',
       'Escritorio',
       'FUNCIONANDO',
-      'Cliente web y captura de pantalla del navegador activos (agente nativo macOS disponible en /python-backend).',
+      'Centro de administración web. La Sony Bravia funciona de forma autónoma aunque el Mac esté apagado.',
       'on',
       null,
-      'macOS',
+      'Admin Web',
       nowIso
     );
     insertDevice.run(
@@ -217,7 +358,7 @@ export function seedInitialData(): void {
       'bravia_tv',
       'Salón',
       'PENDIENTE DE CONFIGURACIÓN',
-      'Requiere SONY_BRAVIA_IP y SONY_BRAVIA_PSK en .env o puente Home Assistant en red local.',
+      'Requiere SONY_BRAVIA_IP y SONY_BRAVIA_PSK en servidor (y WoL/Inicio remoto para encendido a las 07:15).',
       'unknown',
       24,
       'HDMI 1',
@@ -253,7 +394,7 @@ export function seedInitialData(): void {
       'echo_dot',
       'Salón',
       'PENDIENTE DE CONFIGURACIÓN',
-      'Requiere Home Assistant (Alexa Media Player) o Skill webhook configurada.',
+      'Skill oficial ASK y rutinas vía Home Assistant / webhook sin alterar firmware Alexa.',
       'unknown',
       null,
       null,
@@ -265,7 +406,7 @@ export function seedInitialData(): void {
       'webcam',
       'Escritorio',
       'FUNCIONANDO',
-      'Lista para procesamiento 100% local en navegador mediante permiso explícito del usuario.',
+      'Procesamiento local bajo consentimiento sin almacenar grabaciones.',
       'off',
       null,
       'Local MediaStream',
@@ -326,10 +467,10 @@ export function seedInitialData(): void {
         'INSERT INTO goals (title, description, category, progress, target_date, status) VALUES (?, ?, ?, ?, ?, ?)'
       )
       .run(
-        'Desplegar ecosistema KAPAH OS en MacBook Pro M1 Pro',
-        'Configurar entorno local, conectar Sony Bravia KD-32W800, Home Assistant y PWA en iPhone 16 Plus.',
+        'Automatizar KAPAH OS en Sony Bravia KD-32W800',
+        'Operar la TV de forma independiente al MacBook con voz continua, bus 174 (parada 5255) y planificador de estudio.',
         'Tecnología',
-        35,
+        45,
         nextMonth,
         'active'
       );
@@ -340,8 +481,8 @@ export function seedInitialData(): void {
       'INSERT INTO tasks (title, notes, priority, status, due_date, goal_id, source) VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
     insertTask.run(
-      'Configurar IP fija y PSK en Sony Bravia KD-32W800',
-      'Ajustes > Red > Red doméstica > Control IP en la TV para habilitar encendido y volumen.',
+      'Activar Inicio remoto y Control IP en Sony Bravia KD-32W800',
+      'Ajustes > Red > Red doméstica > Control IP e Inicio remoto para encendido programado 07:15 L-V.',
       'high',
       'pending',
       todayStr,
@@ -349,9 +490,9 @@ export function seedInitialData(): void {
       'manual'
     );
     insertTask.run(
-      'Instalar KAPAH Mobile PWA en iPhone 16 Plus',
-      'Abrir desde Safari y pulsar Compartir > Añadir a pantalla de inicio.',
-      'medium',
+      'Configurar credenciales EMT_CLIENT_ID y EMT_PASS_KEY en servidor cloud',
+      'Permite tiempos reales oficiales del bus 174 en parada 5255.',
+      'high',
       'pending',
       todayStr,
       goalId,
@@ -367,23 +508,13 @@ export function seedInitialData(): void {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     insertCal.run(
-      'Bloque de enfoque técnico (Demostración)',
-      `${todayStr}T10:00:00`,
-      `${todayStr}T11:30:00`,
-      'MacBook Pro M1 Pro',
-      'Enfoque',
+      'Bloque de estudio matinal (Demostración)',
+      `${todayStr}T07:20:00`,
+      `${todayStr}T07:55:00`,
+      'Salón · KAPAH Bravia',
+      'Estudio',
       'demo',
       `demo-${todayStr}-1`,
-      1
-    );
-    insertCal.run(
-      'Revisión diaria de objetivos y rutinas (Demostración)',
-      `${todayStr}T19:30:00`,
-      `${todayStr}T20:00:00`,
-      'Salón · Bravia HUD',
-      'Organización',
-      'demo',
-      `demo-${todayStr}-2`,
       1
     );
   }
@@ -393,9 +524,9 @@ export function seedInitialData(): void {
     db.prepare(
       'INSERT INTO reminders (title, trigger_time, trigger_type, is_done, source) VALUES (?, ?, ?, ?, ?)'
     ).run(
-      'Revisar tareas pendientes al llegar al escritorio',
+      'Revisar llegada del bus 174 en parada 5255 antes de salir',
       null,
-      'presence',
+      'time',
       0,
       'manual'
     );
@@ -403,14 +534,23 @@ export function seedInitialData(): void {
 
   const actCount = db.prepare('SELECT COUNT(*) as c FROM activity_logs').get() as { c: number };
   if (actCount.c === 0) {
-    logActivity('KAPAH CORE', 'Sistema inicializado', 'Base de datos SQLite y sincronización WebSocket activas.');
+    logActivity(
+      'KAPAH CORE',
+      'Sistema cloud-first inicializado',
+      'Base SQLite operativa; parada 5255 (L174) y horario Bravia L-V 07:15/08:00 listos.'
+    );
   }
 }
 
-export function logActivity(module: string, action: string, detail = ''): ActivityLog {
+export function logActivity(
+  module: string,
+  action: string,
+  detail = '',
+  level: 'info' | 'warn' | 'error' = 'info'
+): ActivityLog {
   const res = db
-    .prepare('INSERT INTO activity_logs (module, action, detail) VALUES (?, ?, ?)')
-    .run(module, action, detail);
+    .prepare('INSERT INTO activity_logs (module, action, detail, level) VALUES (?, ?, ?, ?)')
+    .run(module, action, detail, level);
   return db
     .prepare('SELECT * FROM activity_logs WHERE id = ?')
     .get(Number(res.lastInsertRowid)) as unknown as ActivityLog;
@@ -423,8 +563,13 @@ export function getSystemFlags(): SystemStateFlags {
   }>;
   const map = new Map(rows.map((r) => [r.key, r.value]));
   const rawProvider = map.get('aiProvider');
-  const aiProvider: 'gemini' | 'groq' | 'openrouter' =
-    rawProvider === 'groq' || rawProvider === 'openrouter' ? rawProvider : 'gemini';
+  const aiProvider: FreeAiProviderId =
+    rawProvider === 'gemini' ||
+    rawProvider === 'openrouter' ||
+    rawProvider === 'mistral' ||
+    rawProvider === 'groq'
+      ? rawProvider
+      : 'groq';
 
   return {
     notificationsMuted: map.get('notificationsMuted') === 'true',
@@ -436,7 +581,7 @@ export function getSystemFlags(): SystemStateFlags {
     voiceFirstEnabled: map.get('voiceFirstEnabled') !== 'false',
     voicePrivacyPaused: map.get('voicePrivacyPaused') === 'true',
     aiProvider,
-    aiModel: map.get('aiModel') || 'gemini-4-hydrogen',
+    aiModel: map.get('aiModel') || 'openai/gpt-oss-20b',
     briefTvReplies: map.get('briefTvReplies') !== 'false',
     rememberPreferences: map.get('rememberPreferences') !== 'false',
     weatherCity: map.get('weatherCity') || process.env.KAPAH_WEATHER_CITY || 'Madrid',
@@ -475,6 +620,82 @@ export function listReminders(): Reminder[] {
     .all() as unknown as Reminder[];
 }
 
+export function listTimers(): TimerItem[] {
+  return db
+    .prepare("SELECT * FROM timers WHERE status != 'cancelled' ORDER BY target_epoch_ms ASC, id DESC LIMIT 20")
+    .all() as unknown as TimerItem[];
+}
+
+export function listStudyExams(): StudyExam[] {
+  const rows = db.prepare('SELECT * FROM study_exams ORDER BY exam_date ASC, id DESC').all() as Array<{
+    id: number;
+    subject: string;
+    exam_date: string;
+    difficulty: StudyDifficulty;
+    topics_json: string;
+    total_recommended_hours: number;
+    explanation: string;
+    created_at: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    subject: r.subject,
+    exam_date: r.exam_date,
+    difficulty: r.difficulty,
+    topics: JSON.parse(r.topics_json || '[]') as StudyTopic[],
+    total_recommended_hours: r.total_recommended_hours,
+    explanation: r.explanation,
+    created_at: r.created_at,
+  }));
+}
+
+export function listStudySessions(): StudySession[] {
+  return db
+    .prepare(
+      `SELECT s.*, e.subject
+       FROM study_sessions s
+       JOIN study_exams e ON e.id = s.exam_id
+       ORDER BY s.session_date ASC, s.is_review ASC, s.id ASC`
+    )
+    .all() as unknown as StudySession[];
+}
+
+export function listUnavailableDays(): StudyUnavailableDay[] {
+  return db
+    .prepare('SELECT * FROM study_unavailable_days ORDER BY day_date ASC')
+    .all() as unknown as StudyUnavailableDay[];
+}
+
+export function getBraviaSchedule(): BraviaScheduleConfig {
+  return db.prepare('SELECT * FROM bravia_schedule WHERE id = 1').get() as unknown as BraviaScheduleConfig;
+}
+
+export function updateBraviaSchedule(
+  patch: Partial<{
+    enabled: boolean;
+    power_on_time: string;
+    power_off_time: string;
+    weekdays_only: boolean;
+    mac_address: string;
+    last_run_summary: string;
+  }>
+): BraviaScheduleConfig {
+  const current = getBraviaSchedule();
+  db.prepare(
+    `UPDATE bravia_schedule
+     SET enabled = ?, power_on_time = ?, power_off_time = ?, weekdays_only = ?, mac_address = ?, last_run_summary = ?, updated_at = datetime('now')
+     WHERE id = 1`
+  ).run(
+    patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : current.enabled,
+    patch.power_on_time ?? current.power_on_time,
+    patch.power_off_time ?? current.power_off_time,
+    patch.weekdays_only !== undefined ? (patch.weekdays_only ? 1 : 0) : current.weekdays_only,
+    patch.mac_address !== undefined ? patch.mac_address.trim() : current.mac_address,
+    patch.last_run_summary ?? current.last_run_summary
+  );
+  return getBraviaSchedule();
+}
+
 export function listMemories(): MemoryItem[] {
   return db.prepare('SELECT * FROM memories ORDER BY id DESC').all() as unknown as MemoryItem[];
 }
@@ -508,7 +729,12 @@ export function listDevices(): DeviceRecord[] {
   return db.prepare('SELECT * FROM devices ORDER BY id ASC').all() as unknown as DeviceRecord[];
 }
 
-export function listActivities(limit = 25): ActivityLog[] {
+export function listActivities(limit = 30, levelFilter?: string): ActivityLog[] {
+  if (levelFilter && ['info', 'warn', 'error'].includes(levelFilter)) {
+    return db
+      .prepare('SELECT * FROM activity_logs WHERE level = ? ORDER BY id DESC LIMIT ?')
+      .all(levelFilter, limit) as unknown as ActivityLog[];
+  }
   return db
     .prepare('SELECT * FROM activity_logs ORDER BY id DESC LIMIT ?')
     .all(limit) as unknown as ActivityLog[];
@@ -520,11 +746,107 @@ export function listChatMessages(limit = 40): ChatMessage[] {
     .all(limit) as unknown as ChatMessage[];
 }
 
+export interface ChatSummaryState {
+  summary_text: string;
+  last_message_id: number;
+  summarized_count: number;
+  updated_at: string;
+}
+
+export function getChatSummaryState(): ChatSummaryState {
+  const row = db
+    .prepare('SELECT summary_text, last_message_id, summarized_count, updated_at FROM chat_summaries WHERE id = 1')
+    .get() as unknown as ChatSummaryState | undefined;
+  return (
+    row ?? {
+      summary_text: '',
+      last_message_id: 0,
+      summarized_count: 0,
+      updated_at: new Date().toISOString(),
+    }
+  );
+}
+
+export function upsertChatSummaryState(
+  summaryText: string,
+  lastMessageId: number,
+  summarizedCount: number
+): void {
+  db.prepare(
+    `INSERT INTO chat_summaries (id, summary_text, last_message_id, summarized_count, updated_at)
+     VALUES (1, ?, ?, ?, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       summary_text = excluded.summary_text,
+       last_message_id = excluded.last_message_id,
+       summarized_count = excluded.summarized_count,
+       updated_at = datetime('now')`
+  ).run(summaryText, lastMessageId, summarizedCount);
+}
+
+export function clearChatHistoryAndSummary(): void {
+  db.prepare('DELETE FROM chat_messages').run();
+  db.prepare(
+    "UPDATE chat_summaries SET summary_text = '', last_message_id = 0, summarized_count = 0, updated_at = datetime('now') WHERE id = 1"
+  ).run();
+}
+
+export interface AiProviderStateRow {
+  provider: string;
+  cooldown_until_ms: number;
+  requests_today: number;
+  last_reset_date: string;
+  last_error: string;
+  updated_at: string;
+}
+
+export function getAiProviderStates(): Map<string, AiProviderStateRow> {
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const rows = db.prepare('SELECT * FROM ai_provider_state').all() as unknown as AiProviderStateRow[];
+  const map = new Map<string, AiProviderStateRow>();
+  for (const r of rows) {
+    const normalized =
+      r.last_reset_date !== todayUtc ? { ...r, requests_today: 0, last_reset_date: todayUtc } : r;
+    map.set(r.provider, normalized);
+  }
+  return map;
+}
+
+export function recordAiProviderResult(
+  provider: FreeAiProviderId,
+  result: { ok: boolean; cooldownMs?: number; error?: string }
+): void {
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const existing = db
+    .prepare('SELECT * FROM ai_provider_state WHERE provider = ?')
+    .get(provider) as unknown as AiProviderStateRow | undefined;
+
+  const baseReqCount =
+    existing && existing.last_reset_date === todayUtc ? existing.requests_today : 0;
+  const nextReqCount = baseReqCount + 1;
+  const nextCooldown = result.ok
+    ? 0
+    : Math.max(Date.now() + (result.cooldownMs ?? 60_000), existing?.cooldown_until_ms ?? 0);
+  const nextError = result.ok ? '' : (result.error ?? '').slice(0, 240);
+
+  db.prepare(
+    `INSERT INTO ai_provider_state (provider, cooldown_until_ms, requests_today, last_reset_date, last_error, updated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(provider) DO UPDATE SET
+       cooldown_until_ms = excluded.cooldown_until_ms,
+       requests_today = excluded.requests_today,
+       last_reset_date = excluded.last_reset_date,
+       last_error = excluded.last_error,
+       updated_at = datetime('now')`
+  ).run(provider, nextCooldown, nextReqCount, todayUtc, nextError);
+}
+
 export function getTransitConfig(): TransitConfig {
   return db.prepare('SELECT * FROM transit_config WHERE id = 1').get() as unknown as TransitConfig;
 }
 
-export function updateTransitConfig(patch: Partial<Omit<TransitConfig, 'id' | 'updated_at'>>): TransitConfig {
+export function updateTransitConfig(
+  patch: Partial<Omit<TransitConfig, 'id' | 'updated_at'>>
+): TransitConfig {
   const current = getTransitConfig();
   db.prepare(
     `UPDATE transit_config

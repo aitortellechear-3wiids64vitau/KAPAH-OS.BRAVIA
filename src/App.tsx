@@ -5,6 +5,7 @@ import {
   Calendar,
   Cpu,
   Eye,
+  GraduationCap,
   Home,
   LayoutDashboard,
   Monitor,
@@ -17,6 +18,7 @@ import { DashboardView } from './components/DashboardView';
 import { HomeRoutinesView } from './components/HomeRoutinesView';
 import { LifeView } from './components/LifeView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { StudyPlannerView } from './components/StudyPlannerView';
 import { SystemStatusView } from './components/SystemStatusView';
 import { TransitView } from './components/TransitView';
 import { TvDisplayView } from './components/TvDisplayView';
@@ -26,7 +28,7 @@ import { useKapahStore } from './hooks/useKapahStore';
 import { useVoiceWakeWord } from './hooks/useVoiceWakeWord';
 import type { ViewportMode } from './types/kapah';
 
-type TabId = 'dashboard' | 'brain' | 'transit' | 'life' | 'vision' | 'home' | 'system';
+type TabId = 'dashboard' | 'brain' | 'transit' | 'study' | 'life' | 'vision' | 'home' | 'system';
 
 const NAV_ITEMS: Array<{
   id: TabId;
@@ -36,14 +38,15 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Panel Central', mobileLabel: 'Panel', icon: LayoutDashboard },
   { id: 'brain', label: 'KAPAH Brain', mobileLabel: 'Brain', icon: Brain },
-  { id: 'transit', label: 'KAPAH Transit', mobileLabel: 'Bus', icon: Bus },
-  { id: 'life', label: 'KAPAH Life', mobileLabel: 'Agenda', icon: Calendar },
+  { id: 'transit', label: 'Bus 174 · 5255', mobileLabel: 'Bus 174', icon: Bus },
+  { id: 'study', label: 'Plan Estudio', mobileLabel: 'Estudio', icon: GraduationCap },
+  { id: 'life', label: 'Agenda y Timers', mobileLabel: 'Agenda', icon: Calendar },
   { id: 'vision', label: 'Vision y Screen', mobileLabel: 'Visión', icon: Eye },
-  { id: 'home', label: 'Home y Rutinas', mobileLabel: 'Casa', icon: Home },
-  { id: 'system', label: 'Integraciones', mobileLabel: 'Sistema', icon: Cpu },
+  { id: 'home', label: 'Bravia y Casa', mobileLabel: 'Casa', icon: Home },
+  { id: 'system', label: 'Admin y Registros', mobileLabel: 'Admin', icon: Cpu },
 ];
 
-const MOBILE_TABS: TabId[] = ['dashboard', 'brain', 'transit', 'life', 'home'];
+const MOBILE_TABS: TabId[] = ['dashboard', 'brain', 'transit', 'study', 'home'];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('dashboard');
@@ -157,6 +160,9 @@ export default function App() {
               Clientes activos: {snapshot.stats.connectedClients}
             </p>
           )}
+          <p className="text-[11px] text-slate-400 pt-1">
+            Centro Admin Web · TV Bravia autónoma 24/7
+          </p>
         </div>
       </aside>
 
@@ -303,6 +309,9 @@ export default function App() {
                   onRefresh={refresh}
                   onSpeakText={voice.speakSpanish}
                 />
+              )}
+              {activeTab === 'study' && (
+                <StudyPlannerView snapshot={snapshot} onRefresh={refresh} />
               )}
               {activeTab === 'life' && (
                 <LifeView snapshot={snapshot} onRefresh={refresh} />

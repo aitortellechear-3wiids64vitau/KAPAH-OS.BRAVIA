@@ -1,42 +1,28 @@
 package com.kapah.tv
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
-import android.hardware.camera2.CameraCaptureSession
-import android.hardware.camera2.CameraDevice
-import android.hardware.camera2.CameraManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.PermissionRequest
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -45,65 +31,75 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class TvTab {
+    ASSISTANT,
+    BUS_174,
+    TIMERS,
+    STUDY,
+    AGENDA,
+    HARDWARE,
+    SETTINGS,
+}
+
+data class ConversationTurn(
+    val role: String,
+    val text: String,
+)
+
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
-    private enum class TvTab { ASSISTANT, HARDWARE, REMOTE, PREFS }
-    private enum class AiUiState(val label: String, val colorHex: String) {
-        IDLE("EN REPOSO", "#94A3B8"),
-        LISTENING("ESCUCHANDO", "#22D3EE"),
-        THINKING("PROCESANDO", "#F59E0B"),
-        SPEAKING("RESPONDIENDO", "#34D399"),
-        ERROR("AVISO", "#FB7185"),
-    }
+    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val uiHandler = Handler(Looper.getMainLooper())
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val clockHandler = Handler(Looper.getMainLooper())
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var clockText: TextView
+    private lateinit var dateWeatherText: TextView
+    private lateinit var cloudBadge: TextView
+    private lateinit var timerStripBadge: TextView
+    private lateinit var micMuteTopBtn: Button
+    private lateinit var tabContentContainer: LinearLayout
+    private lateinit var navButtons: MutableMap<TvTab, Button>
 
-    private var currentTab = TvTab.ASSISTANT
-    private var aiState = AiUiState.IDLE
+    private var orbView: KapahOrbView? = null
+    private var voiceStatusText: TextView? = null
+    private var activeTimersInlineText: TextView? = null
+    private var cameraStatusText: TextView? = null
+    private var micRmsText: TextView? = null
+
+    private var currentTab: TvTab = TvTab.ASSISTANT
+    private var voiceState: VoiceEngineState = VoiceEngineState.STANDBY_WAKEWORD
+    private var voiceStatusMsg: String = "Iniciando asistente de voz continuo..."
+    private var lastTranscript: String = ""
+    private var lastAssistantReply: String = ""
+    private val conversationLog = mutableListOf<ConversationTurn>()
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var micListeningNow = false
-    private var cameraPreviewActive = false
-    private var activeCameraDevice: CameraDevice? = null
-    private var webView: WebView? = null
-    private var webModeOpen = false
-
-    // Top HUD views
-    private lateinit var rootContainer: FrameLayout
-    private lateinit var nativeShell: LinearLayout
-    private lateinit var webOverlay: LinearLayout
-    private lateinit var webContainer: FrameLayout
-    private lateinit var webStatusBanner: TextView
-
-    private lateinit var clockText: TextView
-    private lateinit var dateText: TextView
-    private lateinit var weatherText: TextView
-    private lateinit var aiStateBadge: TextView
-    private lateinit var hwActiveBadge: TextView
-    private lateinit var tabContentScroll: ScrollView
-    private lateinit var tabContentContainer: LinearLayout
-
-    // Live assistant references
-    private var lastTranscript = ""
-    private var lastAssistantReply = "Listo para ayudarte en tu Sony Bravia KD-32W800. Pulsa 'Dictar por voz' o escribe una consulta."
+    private var isOfflineMode = false
     private var cachedSync: TvSyncPayload? = null
-    private var fallbackWeather = "Clima pendiente"
+    private var activeTimers: MutableList<TvTimerModel> = mutableListOf()
 
-    private val tabButtons = mutableMapOf<TvTab, Button>()
+    private lateinit var voiceEngine: VoiceAssistantEngine
+    private lateinit var cameraController: CameraHardwareController
 
-    private val clockRunnable = object : Runnable {
+    private val tickRunnable = object : Runnable {
         override fun run() {
-            updateClockAndBadges()
-            clockHandler.postDelayed(this, 1000L)
+            updateTopTelemetry()
+            checkExpiredTimersAndRefreshLabels()
+            uiHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private val remoteSyncRunnable = object : Runnable {
+        override fun run() {
+            refreshRemoteData(silent = true)
+            uiHandler.postDelayed(this, 60_000L)
         }
     }
 
@@ -111,249 +107,433 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        tts = runCatching { TextToSpeech(this, this) }.getOrNull()
+        ensureInitialCloudDefaults()
+        activeTimers = TimerAndReminderManager.loadLocalTimers(this)
+
+        runCatching { tts = TextToSpeech(this, this) }
+
+        voiceEngine = VoiceAssistantEngine(
+            context = this,
+            scope = scope,
+            getServerUrl = { KapahTvPrefs.getServerBaseUrl(this) },
+            getWakeWord = {
+                KapahTvPrefs.prefs(this).getString(KapahTvPrefs.KEY_WAKE_WORD, "kapah") ?: "kapah"
+            },
+            onStateChanged = { st, msg ->
+                runOnUiThread {
+                    voiceState = st
+                    voiceStatusMsg = msg
+                    orbView?.orbMode = st
+                    voiceStatusText?.text = msg
+                    updateMicMuteButtonLabel()
+                }
+            },
+            onAudioLevel = { amp ->
+                runOnUiThread {
+                    orbView?.audioAmplitude = amp
+                }
+            },
+            onCommandRecognized = { cmd ->
+                runOnUiThread {
+                    submitAiPrompt(cmd)
+                }
+            },
+            onWakeChime = {
+                TimerAndReminderManager.playAlertChime()
+            },
+        )
+
+        cameraController = CameraHardwareController(this) { active, message ->
+            runOnUiThread {
+                cameraStatusText?.text = message
+                cameraStatusText?.setTextColor(
+                    Color.parseColor(if (active) "#34D399" else "#FBBF24")
+                )
+            }
+        }
+        cameraController.startMonitoringAvailability {
+            runOnUiThread {
+                if (currentTab == TvTab.HARDWARE) renderCurrentTab()
+            }
+        }
+
+        buildHudLayout()
+        setContentView(rootLayout)
 
         loadCachedSync()
-        buildRootUi()
         renderCurrentTab()
-        refreshRemoteData()
+        refreshRemoteData(silent = false)
+        requestAudioAndNotificationPermissionsIfNeeded()
+    }
 
-        clockHandler.post(clockRunnable)
+    override fun onResume() {
+        super.onResume()
+        uiHandler.removeCallbacks(tickRunnable)
+        uiHandler.post(tickRunnable)
+        uiHandler.removeCallbacks(remoteSyncRunnable)
+        uiHandler.postDelayed(remoteSyncRunnable, 60_000L)
+
+        val micEnabled = KapahTvPrefs.prefs(this).getBoolean(KapahTvPrefs.KEY_MIC_ENABLED, true)
+        voiceEngine.setMuted(!micEnabled)
+        voiceEngine.setForeground(true)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Privacidad estricta: nunca grabar ni escuchar en segundo plano
+        voiceEngine.setForeground(false)
+        cameraController.closePreview()
+        uiHandler.removeCallbacks(tickRunnable)
+        uiHandler.removeCallbacks(remoteSyncRunnable)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        voiceEngine.setForeground(false)
+        cameraController.release()
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val res = tts?.setLanguage(Locale("es", "ES"))
-            ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
-        }
-    }
-
-    private fun loadCachedSync() {
-        val raw = KapahTvPrefs.prefs(this).getString(KapahTvPrefs.KEY_CACHED_SYNC_JSON, null)
-        if (!raw.isNullOrBlank()) {
-            cachedSync = runCatching { KapahBackendClient.parseSyncJson(raw) }.getOrNull()
-        }
-    }
-
-    private fun refreshRemoteData() {
-        val baseUrl = KapahTvPrefs.getServerBaseUrl(this)
-        scope.launch {
-            if (baseUrl.isNotBlank()) {
-                val res = KapahBackendClient.fetchSync(baseUrl)
-                res.onSuccess { sync ->
-                    cachedSync = sync
-                    KapahTvPrefs.prefs(this@MainActivity).edit()
-                        .putString(KapahTvPrefs.KEY_CACHED_SYNC_JSON, sync.rawJson)
-                        .apply()
-                    updateClockAndBadges()
-                    if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+            tts?.language = Locale("es", "ES")
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    runOnUiThread {
+                        voiceState = VoiceEngineState.SPEAKING
+                        orbView?.orbMode = VoiceEngineState.SPEAKING
+                        voiceStatusText?.text = "KAPAH respondiendo..."
+                    }
                 }
-            } else {
-                fallbackWeather = KapahBackendClient.fetchOpenMeteoFallback()
-                updateClockAndBadges()
-            }
+
+                override fun onDone(utteranceId: String?) {
+                    runOnUiThread {
+                        // Reanudar conversación continua tras responder
+                        voiceEngine.openFollowUpConversationWindow(15_000L)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    runOnUiThread {
+                        voiceEngine.openFollowUpConversationWindow(10_000L)
+                    }
+                }
+            })
+            ttsReady = true
         }
     }
 
-    private fun buildRootUi() {
-        rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#050912"))
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (requestCode == REQ_MIC || requestCode == REQ_BOTH) {
+            KapahTvPrefs.prefs(this).edit().putBoolean(KapahTvPrefs.KEY_MIC_ENABLED, granted).apply()
+            voiceEngine.setMuted(!granted)
+            voiceEngine.refreshListeningState()
         }
+        renderCurrentTab()
+    }
 
-        nativeShell = LinearLayout(this).apply {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && currentTab != TvTab.ASSISTANT) {
+            switchTab(TvTab.ASSISTANT)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun ensureInitialCloudDefaults() {
+        val prefs = KapahTvPrefs.prefs(this)
+        val currentUrl = prefs.getString(KapahTvPrefs.KEY_SERVER_URL, "") ?: ""
+        if (currentUrl.isBlank() || currentUrl == "http://192.168.1.50:3000") {
+            prefs.edit().putString(KapahTvPrefs.KEY_SERVER_URL, KapahTvPrefs.DEFAULT_CLOUD_SERVER_URL).apply()
+        }
+        if (!prefs.contains(KapahTvPrefs.KEY_MIC_ENABLED)) {
+            prefs.edit().putBoolean(KapahTvPrefs.KEY_MIC_ENABLED, true).apply()
+        }
+        if (!prefs.contains(KapahTvPrefs.KEY_CONTINUOUS_VOICE)) {
+            prefs.edit().putBoolean(KapahTvPrefs.KEY_CONTINUOUS_VOICE, true).apply()
+        }
+    }
+
+    private fun requestAudioAndNotificationPermissionsIfNeeded() {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_BOTH)
+        }
+    }
+
+    private fun buildHudLayout() {
+        navButtons = mutableMapOf()
+        rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(20), dp(28), dp(20))
+            setBackgroundColor(Color.parseColor("#040812"))
+            setPadding(dp(22), dp(14), dp(22), dp(14))
         }
 
-        // Top HUD Header
-        val header = LinearLayout(this).apply {
+        // Top Bar
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
+            setPadding(dp(4), 0, dp(4), dp(12))
         }
 
-        val leftTitleCol = LinearLayout(this).apply {
+        val brandCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val brand = TextView(this).apply {
-            text = "KAPAH OS · SONY BRAVIA TV"
-            textSize = 22f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#22D3EE"))
+        val title = TextView(this).apply {
+            text = "KAPAH OS  ·  BRAVIA HUD"
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
         }
-        dateText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.parseColor("#94A3B8"))
+        dateWeatherText = TextView(this).apply {
+            text = "Cargando fecha y clima..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#38BDF8"))
         }
-        weatherText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.parseColor("#CBD5E1"))
-        }
-        leftTitleCol.addView(brand)
-        leftTitleCol.addView(dateText)
-        leftTitleCol.addView(weatherText)
+        brandCol.addView(title)
+        brandCol.addView(dateWeatherText)
 
-        val rightStatusCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
+        timerStripBadge = TextView(this).apply {
+            text = ""
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#22D3EE"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
         }
+
+        cloudBadge = TextView(this).apply {
+            text = "CLOUD AUTÓNOMO"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#34D399"))
+            setPadding(dp(10), dp(4), dp(12), dp(4))
+        }
+
+        micMuteTopBtn = createTvButton("MIC ACTIVO") {
+            val prefs = KapahTvPrefs.prefs(this)
+            val nextEnabled = !prefs.getBoolean(KapahTvPrefs.KEY_MIC_ENABLED, true)
+            prefs.edit().putBoolean(KapahTvPrefs.KEY_MIC_ENABLED, nextEnabled).apply()
+            if (nextEnabled && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            } else {
+                voiceEngine.setMuted(!nextEnabled)
+            }
+            updateMicMuteButtonLabel()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply {
+                rightMargin = dp(14)
+            }
+        }
+
         clockText = TextView(this).apply {
-            textSize = 34f
+            text = "--:--"
+            textSize = 28f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#F1F5F9"))
-            gravity = Gravity.END
         }
-        val badgesRow = LinearLayout(this).apply {
+
+        topBar.addView(brandCol)
+        topBar.addView(timerStripBadge)
+        topBar.addView(cloudBadge)
+        topBar.addView(micMuteTopBtn)
+        topBar.addView(clockText)
+        rootLayout.addView(topBar)
+
+        // Divider
+        rootLayout.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            setBackgroundColor(Color.parseColor("#162544"))
+        })
+
+        // Body: Slim Left Rail + Right Main HUD Area
+        val bodyRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        hwActiveBadge = TextView(this).apply {
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, dp(14), 0)
-        }
-        aiStateBadge = TextView(this).apply {
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-        }
-        badgesRow.addView(hwActiveBadge)
-        badgesRow.addView(aiStateBadge)
-        rightStatusCol.addView(clockText)
-        rightStatusCol.addView(badgesRow)
-
-        header.addView(leftTitleCol)
-        header.addView(rightStatusCol)
-        nativeShell.addView(header)
-
-        // Navigation Tabs (D-pad friendly)
-        val navRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(14))
-        }
-        val tabDefs = listOf(
-            TvTab.ASSISTANT to "Inicio y Asistente",
-            TvTab.HARDWARE to "Cámara y Micrófono",
-            TvTab.REMOTE to "Mando RMF-TX520E",
-            TvTab.PREFS to "Preferencias y Web",
-        )
-        tabDefs.forEachIndexed { index, (tab, title) ->
-            val btn = createTvButton(title) {
-                currentTab = tab
-                updateTabHighlights()
-                renderCurrentTab()
-            }.apply {
-                val lp = LinearLayout.LayoutParams(0, dp(48), 1f)
-                if (index < tabDefs.lastIndex) lp.rightMargin = dp(10)
-                layoutParams = lp
-            }
-            tabButtons[tab] = btn
-            navRow.addView(btn)
-        }
-        nativeShell.addView(navRow)
-
-        tabContentContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        tabContentScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            )
-            addView(tabContentContainer)
+            ).apply { topMargin = dp(14) }
         }
-        nativeShell.addView(tabContentScroll)
 
-        // WebView overlay (launched explicitly or when preferred, with safe error recovery)
-        webOverlay = LinearLayout(this).apply {
+        val leftRail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#050912"))
+            layoutParams = LinearLayout.LayoutParams(dp(186), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                rightMargin = dp(16)
+            }
         }
-        val webTopBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            setBackgroundColor(Color.parseColor("#0B1324"))
-        }
-        webStatusBanner = TextView(this).apply {
-            text = "Modo Web HUD KAPAH (?mode=tv) · Pulsa Atrás para volver a TV nativa"
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val closeWebBtn = createTvButton("Volver a TV Nativa") { closeWebHud() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42))
-        }
-        webTopBar.addView(webStatusBanner)
-        webTopBar.addView(closeWebBtn)
-        webContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        webOverlay.addView(webTopBar)
-        webOverlay.addView(webContainer)
 
-        rootContainer.addView(nativeShell)
-        rootContainer.addView(webOverlay)
-        setContentView(rootContainer)
+        val navDefs = listOf(
+            TvTab.ASSISTANT to "Asistente",
+            TvTab.BUS_174 to "Bus 174 · 5255",
+            TvTab.TIMERS to "Temporizadores",
+            TvTab.STUDY to "Plan Estudio",
+            TvTab.AGENDA to "Agenda y Tareas",
+            TvTab.HARDWARE to "Cámara y Mic",
+            TvTab.SETTINGS to "Ajustes Cloud",
+        )
+        navDefs.forEach { (tab, label) ->
+            val btn = createTvButton(label) { switchTab(tab) }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(48)
+                ).apply { bottomMargin = dp(8) }
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setPadding(dp(14), 0, dp(14), 0)
+            }
+            navButtons[tab] = btn
+            leftRail.addView(btn)
+        }
 
-        updateTabHighlights()
-        updateClockAndBadges()
-        tabButtons[TvTab.ASSISTANT]?.requestFocus()
-    }
-
-    private fun updateTabHighlights() {
-        tabButtons.forEach { (tab, btn) ->
-            btn.isSelected = (tab == currentTab)
-            btn.setTextColor(
-                Color.parseColor(if (tab == currentTab) "#22D3EE" else "#E2E8F0")
+        val mainScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            isFocusable = false
+        }
+        tabContentContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        mainScroll.addView(tabContentContainer)
+
+        bodyRow.addView(leftRail)
+        bodyRow.addView(mainScroll)
+        rootLayout.addView(bodyRow)
+        updateNavHighlights()
+        updateMicMuteButtonLabel()
     }
 
-    private fun updateClockAndBadges() {
-        val now = Date()
-        clockText.text = SimpleDateFormat("HH:mm:ss", Locale("es", "ES")).format(now)
-        dateText.text = SimpleDateFormat("EEEE, d 'de' MMMM yyyy", Locale("es", "ES"))
-            .format(now)
-            .replaceFirstChar { it.uppercase() }
+    private fun switchTab(tab: TvTab) {
+        if (currentTab == TvTab.HARDWARE && tab != TvTab.HARDWARE) {
+            cameraController.closePreview()
+        }
+        currentTab = tab
+        updateNavHighlights()
+        renderCurrentTab()
+    }
 
-        weatherText.text = cachedSync?.weatherLine ?: fallbackWeather
+    private fun updateNavHighlights() {
+        navButtons.forEach { (tab, btn) ->
+            val active = tab == currentTab
+            btn.setTextColor(Color.parseColor(if (active) "#22D3EE" else "#CBD5E1"))
+            btn.textSize = if (active) 15f else 14f
+        }
+    }
 
-        aiStateBadge.text = "IA: ${aiState.label}"
-        aiStateBadge.setTextColor(Color.parseColor(aiState.colorHex))
-
-        val micFlag = if (micListeningNow) "MIC ACTIVO" else "MIC INACTIVO"
-        val camFlag = if (cameraPreviewActive) "CÁM ACTIVA" else "CÁM INACTIVA"
-        hwActiveBadge.text = "$micFlag · $camFlag"
-        hwActiveBadge.setTextColor(
+    private fun updateMicMuteButtonLabel() {
+        val enabled = KapahTvPrefs.prefs(this).getBoolean(KapahTvPrefs.KEY_MIC_ENABLED, true)
+        val permOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        micMuteTopBtn.text = when {
+            !permOk -> "ACTIVAR MIC"
+            !enabled -> "MIC SILENCIADO"
+            voiceState == VoiceEngineState.ACTIVE_CONVERSATION -> "ESCUCHANDO..."
+            else -> "MIC CONTINUO"
+        }
+        micMuteTopBtn.setTextColor(
             Color.parseColor(
-                if (micListeningNow || cameraPreviewActive) "#22D3EE" else "#64748B"
+                if (!permOk || !enabled) "#F87171" else "#22D3EE"
             )
         )
     }
 
-    private fun setAiUiState(next: AiUiState) {
-        aiState = next
-        runOnUiThread { updateClockAndBadges() }
+    private fun updateTopTelemetry() {
+        val now = Date()
+        clockText.text = SimpleDateFormat("HH:mm:ss", Locale("es", "ES")).format(now)
+        val dateStr = SimpleDateFormat("EEEE d MMM", Locale("es", "ES")).format(now)
+        val weather = cachedSync?.weatherLine ?: "Clima cargando..."
+        dateWeatherText.text = "$dateStr  ·  $weather"
+
+        cloudBadge.text = if (isOfflineMode) "SIN INTERNET · MODO LOCAL" else "CLOUD AUTÓNOMO"
+        cloudBadge.setTextColor(Color.parseColor(if (isOfflineMode) "#FBBF24" else "#34D399"))
+    }
+
+    private fun checkExpiredTimersAndRefreshLabels() {
+        val nowMs = System.currentTimeMillis()
+        val expired = TimerAndReminderManager.checkExpiredTimers(this, nowMs)
+        if (expired.isNotEmpty()) {
+            activeTimers = TimerAndReminderManager.loadLocalTimers(this)
+            expired.forEach { t ->
+                TimerAndReminderManager.playAlertChime()
+                TimerAndReminderManager.postTvNotification(
+                    this,
+                    "Temporizador finalizado",
+                    "${t.label} ha terminado.",
+                    t.id.toInt()
+                )
+                speakSpanish("Aitor, el temporizador ${t.label} ha terminado.")
+                val baseUrl = KapahTvPrefs.getServerBaseUrl(this)
+                scope.launch {
+                    KapahBackendClient.cancelRemoteTimer(baseUrl, t.id)
+                }
+            }
+            if (currentTab == TvTab.TIMERS || currentTab == TvTab.ASSISTANT) {
+                renderCurrentTab()
+            }
+        }
+
+        val running = activeTimers.filter { it.status == "running" && it.targetEpochMs > nowMs }
+        if (running.isEmpty()) {
+            timerStripBadge.visibility = View.GONE
+            activeTimersInlineText?.text = "Sin temporizadores activos."
+        } else {
+            val first = running.first()
+            val remSec = (first.targetEpochMs - nowMs) / 1000L
+            val formatted = TimerAndReminderManager.formatCountdown(remSec)
+            timerStripBadge.visibility = View.VISIBLE
+            timerStripBadge.text = "⏱ ${first.label}: $formatted"
+            activeTimersInlineText?.text = running.joinToString("\n") { t ->
+                val sec = (t.targetEpochMs - nowMs) / 1000L
+                "• ${t.label}: ${TimerAndReminderManager.formatCountdown(sec)}"
+            }
+        }
     }
 
     private fun renderCurrentTab() {
         tabContentContainer.removeAllViews()
+        orbView = null
+        voiceStatusText = null
+        activeTimersInlineText = null
+        cameraStatusText = null
+        micRmsText = null
+
         when (currentTab) {
-            TvTab.ASSISTANT -> renderAssistantTab()
-            TvTab.HARDWARE -> renderHardwareTab()
-            TvTab.REMOTE -> renderRemoteTab()
-            TvTab.PREFS -> renderPrefsTab()
+            TvTab.ASSISTANT -> renderAssistantHud()
+            TvTab.BUS_174 -> renderBus174Hud()
+            TvTab.TIMERS -> renderTimersHud()
+            TvTab.STUDY -> renderStudyHud()
+            TvTab.AGENDA -> renderAgendaHud()
+            TvTab.HARDWARE -> renderHardwareHud()
+            TvTab.SETTINGS -> renderSettingsHud()
         }
     }
 
-    private fun renderAssistantTab() {
-        val prefs = KapahTvPrefs.prefs(this)
-        val serverUrl = KapahTvPrefs.getServerBaseUrl(this)
-        val briefMode = prefs.getBoolean(KapahTvPrefs.KEY_BRIEF_TV_REPLIES, true)
-
+    private fun renderAssistantHud() {
+        val sync = cachedSync
         val split = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -362,457 +542,476 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
 
-        // Left column: Conversational AI + Voice + Keyboard
-        val leftCard = createSectionCard("Asistente Conversacional KAPAH (${if (briefMode) "Respuestas breves TV" else "Modo completo"})").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+        // Left Column: Orb + Voice Status + Conversation Stream + Composer
+        val leftCard = createSectionCard("Asistente Continuo · «${sync?.wakeWord ?: "Kapah"}»").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f).apply {
                 rightMargin = dp(14)
             }
         }
 
-        if (serverUrl.isBlank()) {
-            leftCard.addView(
-                makeMutedLabel("Servidor local no configurado. Puedes usar reloj, agenda en caché y pruebas de hardware, o configurar la IP de tu Mac en Preferencias para conectar la IA.")
+        val orbRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        val orb = KapahOrbView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(116), dp(116)).apply { rightMargin = dp(14) }
+            orbMode = voiceState
+        }
+        orbView = orb
+
+        val statusCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statusCol.addView(makeBodyLabel("Hola, ${sync?.operatorName ?: "Aitor"}", "#F8FAFC", 18f))
+        val stLabel = makeBodyLabel(voiceStatusMsg, "#22D3EE", 14f).apply {
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        voiceStatusText = stLabel
+        statusCol.addView(stLabel)
+
+        val fallbackMicBtn = createTvButton("Capturar voz directa (respaldo)") {
+            voiceEngine.triggerDirectCloudVoiceCapture(4500L)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38))
+        }
+        statusCol.addView(fallbackMicBtn)
+
+        orbRow.addView(orb)
+        orbRow.addView(statusCol)
+        leftCard.addView(orbRow)
+
+        // Conversation Stream
+        val replyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#060D1E"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        if (conversationLog.isEmpty()) {
+            replyBox.addView(
+                makeMutedLabel("Di «Kapah, ¿cuánto le falta al bus 174?», «Kapah, pon un temporizador de 15 minutos» o escribe abajo.")
             )
+        } else {
+            conversationLog.takeLast(4).forEach { turn ->
+                val prefix = if (turn.role == "user") "Tú: " else "KAPAH: "
+                val col = if (turn.role == "user") "#93C5FD" else "#F1F5F9"
+                replyBox.addView(makeBodyLabel("$prefix${turn.text}", col, 14f).apply {
+                    setPadding(0, dp(2), 0, dp(4))
+                })
+            }
         }
+        leftCard.addView(replyBox)
 
-        if (lastTranscript.isNotBlank()) {
-            leftCard.addView(makeBodyLabel("Tú: «$lastTranscript»", "#22D3EE"))
+        // Text Input + Quick Action Commands
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(8))
         }
-
-        val replyView = makeBodyLabel(lastAssistantReply, "#F1F5F9").apply {
-            textSize = 18f
-            setPadding(0, dp(8), 0, dp(12))
-        }
-        leftCard.addView(replyView)
-
         val promptInput = EditText(this).apply {
-            hint = "Escribe con el teclado o mando (ej. ¿Qué tengo hoy?)"
+            hint = "Escribe orden con el mando..."
             setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(Color.parseColor("#F8FAFC"))
             setBackgroundColor(Color.parseColor("#050912"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
             isSingleLine = true
-            setOnEditorActionListener { _, _, _ ->
-                val text = text.toString().trim()
-                if (text.isNotEmpty()) {
-                    setText("")
-                    submitAiPrompt(text)
-                }
-                true
-            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) }
         }
-        leftCard.addView(promptInput)
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val sendBtn = createTvButton("Enviar consulta") {
-            val text = promptInput.text.toString().trim()
-            if (text.isNotEmpty()) {
+        val sendBtn = createTvButton("Enviar") {
+            val txt = promptInput.text.toString().trim()
+            if (txt.isNotEmpty()) {
                 promptInput.setText("")
-                submitAiPrompt(text)
+                submitAiPrompt(txt)
             }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(dp(110), dp(44))
         }
-        val voiceBtn = createTvButton(if (micListeningNow) "Detener micro" else "Hablar por voz") {
-            if (micListeningNow) stopVoiceDictation() else startVoiceDictation()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(8) }
-        }
-        val speakBtn = createTvButton("Repetir en voz") {
-            speakSpanish(lastAssistantReply)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
-        }
-        actionRow.addView(sendBtn)
-        actionRow.addView(voiceBtn)
-        actionRow.addView(speakBtn)
-        leftCard.addView(actionRow)
+        inputRow.addView(promptInput)
+        inputRow.addView(sendBtn)
+        leftCard.addView(inputRow)
 
-        // Quick TV Prompts (1-click D-pad)
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
+        val quickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf(
-            "¿Qué tengo hoy?" to "¿Qué tengo hoy?",
-            "Próximo autobús" to "¿Cuándo pasa el siguiente autobús?",
-            "Modo Descanso" to "Activa la rutina Modo Descanso",
-        ).forEachIndexed { idx, (label, prompt) ->
-            val qBtn = createTvButton(label) { submitAiPrompt(prompt) }.apply {
-                textSize = 13f
-                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
-                    if (idx < 2) rightMargin = dp(8)
-                }
+            "Bus 174" to "¿Cuánto le falta al bus 174?",
+            "Estudio hoy" to "¿Qué me toca estudiar hoy?",
+            "Timer 15m" to "Pon un temporizador de 15 minutos",
+        ).forEach { (label, cmd) ->
+            val qBtn = createTvButton(label) { submitAiPrompt(cmd) }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) }
             }
             quickRow.addView(qBtn)
         }
         leftCard.addView(quickRow)
 
-        // Right column: Useful Info (Tasks, Agenda, Transit)
-        val rightCard = createSectionCard("Información de Hoy").apply {
+        // Right Column: Live Summary (Bus 174, Active Timers, Today Study)
+        val rightCard = createSectionCard("Telemetría en Tiempo Real").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val sync = cachedSync
-        if (sync == null) {
-            rightCard.addView(makeMutedLabel("Sin sincronización reciente con KAPAH Core. Configura la IP del Mac en Preferencias."))
+        rightCard.addView(makeBodyLabel("EMT PARADA ${sync?.transit?.stopId ?: "5255"} · LÍNEA ${sync?.transit?.favoriteLines ?: "174"}", "#22D3EE", 13f))
+        val deps = sync?.transit?.departures.orEmpty()
+        if (deps.isEmpty()) {
+            rightCard.addView(makeMutedLabel(sync?.transit?.statusMessage ?: "Sin llegadas disponibles ahora."))
         } else {
-            rightCard.addView(makeBodyLabel("Autobús: ${sync.transitLine}", "#22D3EE"))
-            rightCard.addView(makeBodyLabel("Tareas pendientes (${sync.tasks.size}):", "#93C5FD").apply {
-                setPadding(0, dp(10), 0, dp(4))
-            })
-            if (sync.tasks.isEmpty()) {
-                rightCard.addView(makeMutedLabel("Sin tareas pendientes."))
-            } else {
-                sync.tasks.take(4).forEach { t ->
-                    rightCard.addView(makeBodyLabel("• $t", "#E2E8F0"))
-                }
-            }
-            rightCard.addView(makeBodyLabel("Agenda (${sync.events.size}):", "#93C5FD").apply {
-                setPadding(0, dp(10), 0, dp(4))
-            })
-            if (sync.events.isEmpty()) {
-                rightCard.addView(makeMutedLabel("Sin eventos hoy."))
-            } else {
-                sync.events.take(3).forEach { ev ->
-                    rightCard.addView(makeBodyLabel("• $ev", "#CBD5E1"))
-                }
+            deps.take(2).forEach { d ->
+                val eta = if (d.isRealtime && d.estimateMinutes != null) "${d.estimateMinutes} min" else (d.scheduledTime ?: "--")
+                rightCard.addView(makeBodyLabel("L${d.line} → ${d.destination}: $eta", "#F8FAFC", 15f))
             }
         }
-        val syncBtn = createTvButton("Actualizar datos") { refreshRemoteData() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
+
+        rightCard.addView(makeBodyLabel("TEMPORIZADORES", "#93C5FD", 13f).apply {
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        val timersLabel = makeBodyLabel("Sin temporizadores activos.", "#E2E8F0", 14f)
+        activeTimersInlineText = timersLabel
+        rightCard.addView(timersLabel)
+
+        rightCard.addView(makeBodyLabel("ESTUDIO DE HOY", "#93C5FD", 13f).apply {
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        rightCard.addView(
+            makeBodyLabel(
+                sync?.studyTodaySummary?.ifBlank { "Sin sesiones pendientes hoy." }
+                    ?: "Sin sesiones de estudio cargadas.",
+                "#E2E8F0",
+                14f
+            )
+        )
+
+        val refreshBtn = createTvButton("Sincronizar Cloud ahora") { refreshRemoteData(silent = false) }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply {
                 topMargin = dp(12)
             }
         }
-        rightCard.addView(syncBtn)
+        rightCard.addView(refreshBtn)
 
         split.addView(leftCard)
         split.addView(rightCard)
         tabContentContainer.addView(split)
+        checkExpiredTimersAndRefreshLabels()
     }
 
-    private fun submitAiPrompt(prompt: String) {
-        val prefs = KapahTvPrefs.prefs(this)
-        val serverUrl = KapahTvPrefs.getServerBaseUrl(this)
-        val briefMode = prefs.getBoolean(KapahTvPrefs.KEY_BRIEF_TV_REPLIES, true)
-        lastTranscript = prompt
-        setAiUiState(AiUiState.THINKING)
-        if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+    private fun renderBus174Hud() {
+        val t = cachedSync?.transit
+        val card = createSectionCard("EMT Madrid · Parada ${t?.stopId ?: "5255"} · Línea ${t?.favoriteLines ?: "174"}")
+        card.addView(makeBodyLabel(t?.statusMessage ?: "Consultando EMT Madrid...", "#22D3EE", 15f))
+        if (!t?.lastCheckedAt.isNullOrBlank()) {
+            card.addView(makeMutedLabel("Última comprobación: ${t!!.lastCheckedAt}"))
+        }
 
+        val deps = t?.departures.orEmpty()
+        if (deps.isEmpty()) {
+            card.addView(
+                makeMutedLabel("Sin datos de llegada en este momento. Asegúrate de tener EMT_CLIENT_ID y EMT_PASS_KEY configurados en el servidor remoto.")
+                    .apply { setPadding(0, dp(12), 0, dp(12)) }
+            )
+        } else {
+            deps.forEach { d ->
+                val eta = if (d.isRealtime && d.estimateMinutes != null) "${d.estimateMinutes} min" else (d.scheduledTime ?: "--")
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setBackgroundColor(Color.parseColor("#060D1E"))
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(8)
+                    }
+                }
+                val left = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                left.addView(makeBodyLabel("Línea ${d.line}  ·  ${d.destination}", "#F8FAFC", 16f))
+                val dist = if (d.distanceMeters != null) " · a ${d.distanceMeters} m" else ""
+                left.addView(makeMutedLabel("${d.sourceLabel}$dist"))
+
+                val rightEta = TextView(this).apply {
+                    text = eta
+                    textSize = 22f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#22D3EE"))
+                }
+                row.addView(left)
+                row.addView(rightEta)
+                card.addView(row)
+            }
+        }
+
+        val incidents = t?.incidents.orEmpty()
+        if (incidents.isNotEmpty()) {
+            card.addView(makeBodyLabel("INCIDENCIAS:", "#FBBF24", 14f).apply { setPadding(0, dp(12), 0, dp(4)) })
+            incidents.forEach { inc -> card.addView(makeBodyLabel("• $inc", "#FDE68A", 13f)) }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        btnRow.addView(createTvButton("Actualizar Bus 174") {
+            scope.launch {
+                val res = KapahBackendClient.fetchTransit(KapahTvPrefs.getServerBaseUrl(this@MainActivity), "5255", "174")
+                res.onSuccess { updated ->
+                    cachedSync = cachedSync?.copy(transit = updated)
+                    renderCurrentTab()
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(10) } })
+
+        btnRow.addView(createTvButton("Leer llegada en voz alta") {
+            val first = deps.firstOrNull()
+            val msg = if (first == null) {
+                t?.statusMessage ?: "No hay datos disponibles del bus 174 en parada 5255."
+            } else if (first.isRealtime && first.estimateMinutes != null) {
+                "Al autobús 174 en la parada 5255 hacia ${first.destination} le faltan ${first.estimateMinutes} minutos."
+            } else {
+                "Horario programado línea ${first.line}: ${first.scheduledTime}."
+            }
+            speakSpanish(msg)
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f) })
+        card.addView(btnRow)
+        tabContentContainer.addView(card)
+    }
+
+    private fun renderTimersHud() {
+        val card = createSectionCard("Temporizadores Persistentes (Voz y Mando)")
+        val timersLabel = makeBodyLabel("Comprobando temporizadores...", "#22D3EE", 16f).apply {
+            setPadding(0, dp(6), 0, dp(12))
+        }
+        activeTimersInlineText = timersLabel
+        card.addView(timersLabel)
+
+        val quickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            "5 min" to 300,
+            "15 min" to 900,
+            "25 min (Estudio)" to 1500,
+        ).forEach { (label, secs) ->
+            quickRow.addView(createTvButton("Iniciar $label") {
+                startNewTimer(label, secs)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(8) }
+            })
+        }
+        card.addView(quickRow)
+
+        val nowMs = System.currentTimeMillis()
+        activeTimers.filter { it.status == "running" && it.targetEpochMs > nowMs }.forEach { t ->
+            val cancelBtn = createTvButton("Cancelar «${t.label}»") {
+                activeTimers.removeAll { it.id == t.id }
+                TimerAndReminderManager.saveLocalTimers(this, activeTimers)
+                val base = KapahTvPrefs.getServerBaseUrl(this)
+                scope.launch { KapahBackendClient.cancelRemoteTimer(base, t.id) }
+                renderCurrentTab()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply {
+                    topMargin = dp(8)
+                }
+            }
+            card.addView(cancelBtn)
+        }
+
+        tabContentContainer.addView(card)
+        checkExpiredTimersAndRefreshLabels()
+    }
+
+    private fun startNewTimer(label: String, seconds: Int) {
+        val localId = System.currentTimeMillis()
+        val newTimer = TvTimerModel(
+            id = localId,
+            label = label,
+            durationSeconds = seconds,
+            targetEpochMs = System.currentTimeMillis() + seconds * 1000L,
+            status = "running",
+        )
+        activeTimers.add(newTimer)
+        TimerAndReminderManager.saveLocalTimers(this, activeTimers)
+        val base = KapahTvPrefs.getServerBaseUrl(this)
         scope.launch {
-            val res = KapahBackendClient.sendBrainPrompt(serverUrl, prompt, briefMode)
-            res.onSuccess { replyObj ->
-                lastAssistantReply = replyObj.reply
-                setAiUiState(AiUiState.IDLE)
-                if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
-                speakSpanish(replyObj.reply)
-            }.onFailure { err ->
-                lastAssistantReply = "No se pudo obtener respuesta de IA: ${err.message ?: "Error de conexión"}. Comprueba la clave API en el servidor sin inventar respuestas."
-                setAiUiState(AiUiState.ERROR)
-                if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+            val res = KapahBackendClient.createRemoteTimer(base, label, seconds)
+            res.onSuccess { synced ->
+                activeTimers.removeAll { it.id == localId }
+                activeTimers.add(synced)
+                TimerAndReminderManager.saveLocalTimers(this@MainActivity, activeTimers)
             }
         }
+        speakSpanish("Temporizador de $label iniciado.")
+        renderCurrentTab()
     }
 
-    private fun speakSpanish(text: String) {
-        if (!ttsReady || text.isBlank()) return
-        setAiUiState(AiUiState.SPEAKING)
-        tts?.speak(text.take(450), TextToSpeech.QUEUE_FLUSH, null, "kapah_tv_tts")
-        clockHandler.postDelayed({
-            if (aiState == AiUiState.SPEAKING) setAiUiState(AiUiState.IDLE)
-        }, 4500L)
-    }
+    private fun renderStudyHud() {
+        val sync = cachedSync
+        val card = createSectionCard("Planificador Inteligente de Estudio")
+        card.addView(makeBodyLabel(sync?.studyTodaySummary ?: "Sincroniza con tu Centro Web para ver exámenes.", "#22D3EE", 15f))
 
-    private fun startVoiceDictation() {
-        val prefs = KapahTvPrefs.prefs(this)
-        if (!prefs.getBoolean(KapahTvPrefs.KEY_MIC_ENABLED, false)) {
-            lastAssistantReply = "El permiso funcional de micrófono está desactivado en 'Cámara y Micrófono'. Actívalo explícitamente antes de dictar."
-            renderCurrentTab()
-            return
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
-            return
-        }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            lastAssistantReply = "Esta Sony Bravia no tiene un servicio SpeechRecognizer disponible para apps de terceros. Utiliza el teclado en pantalla o el botón de micrófono del sistema."
-            renderCurrentTab()
-            return
-        }
-
-        stopVoiceDictation()
-        try {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        micListeningNow = true
-                        setAiUiState(AiUiState.LISTENING)
-                    }
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {
-                        micListeningNow = false
-                        updateClockAndBadges()
-                    }
-                    override fun onError(error: Int) {
-                        micListeningNow = false
-                        setAiUiState(AiUiState.ERROR)
-                        lastAssistantReply = "Error de captura de voz Android (código $error). Puedes escribir tu consulta con el mando."
-                        if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
-                    }
-                    override fun onResults(results: Bundle?) {
-                        micListeningNow = false
-                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val spoken = matches?.firstOrNull()?.trim() ?: ""
-                        if (spoken.isNotEmpty()) {
-                            submitAiPrompt(spoken)
-                        } else {
-                            setAiUiState(AiUiState.IDLE)
-                        }
-                    }
-                    override fun onPartialResults(partialResults: Bundle?) {}
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
+        val exams = sync?.studyExams.orEmpty()
+        if (exams.isNotEmpty()) {
+            card.addView(makeBodyLabel("EXÁMENES ACTIVOS", "#93C5FD", 13f).apply { setPadding(0, dp(12), 0, dp(4)) })
+            exams.forEach { ex ->
+                card.addView(makeBodyLabel("• ${ex.subject} (${ex.examDate}) · ${ex.totalRecommendedHours}h · Dif: ${ex.difficulty}", "#F8FAFC", 14f))
+                card.addView(makeMutedLabel(ex.explanation))
             }
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            }
-            micListeningNow = true
-            setAiUiState(AiUiState.LISTENING)
-            speechRecognizer?.startListening(intent)
-        } catch (e: Exception) {
-            micListeningNow = false
-            setAiUiState(AiUiState.ERROR)
-            lastAssistantReply = "No se pudo iniciar el micrófono: ${e.message}"
-            if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
         }
+
+        val sessions = sync?.studySessions.orEmpty().filter { it.status == "pending" }
+        card.addView(makeBodyLabel("PRÓXIMAS SESIONES (${sessions.size})", "#93C5FD", 13f).apply { setPadding(0, dp(12), 0, dp(6)) })
+        if (sessions.isEmpty()) {
+            card.addView(makeMutedLabel("No hay sesiones de estudio pendientes. Añade exámenes desde el panel web en tu Mac."))
+        } else {
+            sessions.take(5).forEach { s ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(Color.parseColor("#060D1E"))
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(6)
+                    }
+                }
+                val info = makeBodyLabel("${s.sessionDate} · ${s.subject}: ${s.topic} (${s.durationMinutes} min)", "#E2E8F0", 14f).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val doneBtn = createTvButton("Hecho") {
+                    scope.launch {
+                        KapahBackendClient.toggleStudySessionCompleted(KapahTvPrefs.getServerBaseUrl(this@MainActivity), s.id, true)
+                        refreshRemoteData(silent = false)
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(100), dp(38)) }
+                row.addView(info)
+                row.addView(doneBtn)
+                card.addView(row)
+            }
+        }
+
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val unavailBtn = createTvButton("Hoy no puedo estudiar (Reajustar plan)") {
+            scope.launch {
+                KapahBackendClient.markStudyDayUnavailable(KapahTvPrefs.getServerBaseUrl(this@MainActivity), todayStr)
+                refreshRemoteData(silent = false)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(10) }
+        }
+        card.addView(unavailBtn)
+        tabContentContainer.addView(card)
     }
 
-    private fun stopVoiceDictation() {
-        runCatching { speechRecognizer?.stopListening() }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
-        micListeningNow = false
-        if (aiState == AiUiState.LISTENING) setAiUiState(AiUiState.IDLE)
-        updateClockAndBadges()
+    private fun renderAgendaHud() {
+        val sync = cachedSync
+        val card = createSectionCard("Recordatorios, Tareas y Agenda")
+        card.addView(makeBodyLabel("RECORDATORIOS", "#93C5FD", 13f))
+        val rems = sync?.reminders.orEmpty().filter { !it.isDone }
+        if (rems.isEmpty()) {
+            card.addView(makeMutedLabel("Sin recordatorios pendientes."))
+        } else {
+            rems.take(6).forEach { r ->
+                val whenStr = r.triggerTime?.replace("T", " ")?.take(16) ?: r.triggerType
+                card.addView(makeBodyLabel("• ${r.title} ($whenStr)", "#F8FAFC", 14f))
+            }
+        }
+
+        card.addView(makeBodyLabel("TAREAS PENDIENTES", "#93C5FD", 13f).apply { setPadding(0, dp(12), 0, dp(4)) })
+        val tasks = sync?.tasks.orEmpty()
+        if (tasks.isEmpty()) card.addView(makeMutedLabel("Sin tareas pendientes."))
+        else tasks.take(5).forEach { t -> card.addView(makeBodyLabel("• $t", "#E2E8F0", 14f)) }
+
+        card.addView(makeBodyLabel("CALENDARIO", "#93C5FD", 13f).apply { setPadding(0, dp(12), 0, dp(4)) })
+        val events = sync?.events.orEmpty()
+        if (events.isEmpty()) card.addView(makeMutedLabel("Sin eventos hoy."))
+        else events.take(4).forEach { ev -> card.addView(makeBodyLabel("• $ev", "#CBD5E1", 14f)) }
+
+        tabContentContainer.addView(card)
     }
 
-    private fun renderHardwareTab() {
+    private fun renderHardwareHud() {
         val prefs = KapahTvPrefs.prefs(this)
         val report = HardwareProbe.inspect(this)
+        val card = createSectionCard("Diagnóstico Real de Cámara USB y Micrófono (KD-32W800)")
 
-        val card = createSectionCard("Diagnóstico Real de Hardware · Cámara y Micrófono (Sony Bravia KD-32W800)")
-        card.addView(makeBodyLabel("CÁMARA: ${report.cameraSummary}", if (report.cameraIds.isNotEmpty()) "#34D399" else "#FBBF24"))
-        card.addView(makeBodyLabel("MICRÓFONO: ${report.micSummary}", if (report.audioInputNames.isNotEmpty()) "#34D399" else "#FBBF24").apply {
-            setPadding(0, dp(8), 0, dp(10))
+        card.addView(makeBodyLabel("CÁMARA: ${report.cameraSummary}", if (report.cameraIds.isNotEmpty()) "#34D399" else "#FBBF24", 14f))
+        card.addView(makeBodyLabel("MICRÓFONO: ${report.micSummary}", if (report.audioInputNames.isNotEmpty()) "#34D399" else "#FBBF24", 14f).apply {
+            setPadding(0, dp(6), 0, dp(10))
         })
 
-        val micToggle = CheckBox(this).apply {
-            text = "Permitir uso del micrófono cuando pulse 'Hablar' (Permiso sistema: ${if (report.hasMicPermission) "CONCEDIDO" else "PENDIENTE"})"
-            isChecked = prefs.getBoolean(KapahTvPrefs.KEY_MIC_ENABLED, false) && report.hasMicPermission
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setOnCheckedChangeListener { _, checked ->
-                if (checked && !report.hasMicPermission) {
-                    ActivityCompat.requestPermissions(this@MainActivity, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
-                }
-                prefs.edit().putBoolean(KapahTvPrefs.KEY_MIC_ENABLED, checked).apply()
-            }
-        }
-        val camToggle = CheckBox(this).apply {
-            text = "Permitir uso de cámara USB/integrada únicamente bajo prueba manual (Permiso sistema: ${if (report.hasCameraPermission) "CONCEDIDO" else "PENDIENTE"})"
-            isChecked = prefs.getBoolean(KapahTvPrefs.KEY_CAMERA_ENABLED, false) && report.hasCameraPermission
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setOnCheckedChangeListener { _, checked ->
-                if (checked && !report.hasCameraPermission) {
-                    ActivityCompat.requestPermissions(this@MainActivity, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
-                }
-                if (!checked) closeCameraPreview()
-                prefs.edit().putBoolean(KapahTvPrefs.KEY_CAMERA_ENABLED, checked).apply()
-            }
-        }
-        card.addView(micToggle)
-        card.addView(camToggle)
+        val camStatus = makeBodyLabel("Vista previa en espera.", "#94A3B8", 13f)
+        cameraStatusText = camStatus
+        val rmsLabel = makeBodyLabel("Nivel de entrada real (PCM): sin probar", "#22D3EE", 13f)
+        micRmsText = rmsLabel
+        card.addView(camStatus)
+        card.addView(rmsLabel)
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(12), 0, dp(10))
+            setPadding(0, dp(10), 0, dp(10))
         }
-        val reqPermsBtn = createTvButton("Solicitar Permisos Android") {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA),
-                REQ_BOTH
-            )
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(10) }
+        btnRow.addView(createTvButton("Permisos Android") {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA), REQ_BOTH)
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) } })
+
+        btnRow.addView(createTvButton("Probar Micrófono Real") {
+            scope.launch {
+                rmsLabel.text = "Midiendo señal AudioRecord..."
+                val res = voiceEngine.measureRealMicrophoneRms()
+                res.onSuccess { level ->
+                    val pct = (level * 100).toInt()
+                    rmsLabel.text = if (pct > 3) "Micrófono recibiendo señal real ($pct%)" else "Micrófono activo pero en silencio ($pct%). Habla o verifica el mando/USB."
+                }.onFailure { err ->
+                    rmsLabel.text = "Error AudioRecord: ${err.message}"
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) } })
+
+        val camBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
         }
-        val camTestBtn = createTvButton(if (cameraPreviewActive) "Cerrar Cámara" else "Probar Cámara Real") {
-            if (cameraPreviewActive) {
-                closeCameraPreview()
-                renderCurrentTab()
+
+        val textureView = TextureView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(420), dp(236))
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    if (prefs.getBoolean(KapahTvPrefs.KEY_CAMERA_ENABLED, true) &&
+                        report.hasCameraPermission &&
+                        report.cameraIds.isNotEmpty()
+                    ) {
+                        cameraController.openPreview(this@apply)
+                    }
+                }
+                override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(s: SurfaceTexture): Boolean {
+                    cameraController.closePreview()
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(s: SurfaceTexture) {}
+            }
+        }
+
+        btnRow.addView(createTvButton("Abrir / Probar Cámara") {
+            prefs.edit().putBoolean(KapahTvPrefs.KEY_CAMERA_ENABLED, true).apply()
+            if (!report.hasCameraPermission) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
             } else {
-                renderCurrentTab()
+                cameraController.openPreview(textureView)
             }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
-        }
-        btnRow.addView(reqPermsBtn)
-        btnRow.addView(camTestBtn)
-        card.addView(btnRow)
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f) })
 
-        if (prefs.getBoolean(KapahTvPrefs.KEY_CAMERA_ENABLED, false) &&
-            report.hasCameraPermission &&
-            report.cameraIds.isNotEmpty()
-        ) {
-            val preview = TextureView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(384), dp(216))
-                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-                        openFirstCameraOnSurface(Surface(surface))
-                    }
-                    override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
-                    override fun onSurfaceTextureDestroyed(s: SurfaceTexture): Boolean {
-                        closeCameraPreview()
-                        return true
-                    }
-                    override fun onSurfaceTextureUpdated(s: SurfaceTexture) {}
-                }
-            }
-            card.addView(preview)
-        } else if (report.cameraIds.isEmpty()) {
+        card.addView(btnRow)
+        if (report.cameraIds.isNotEmpty()) {
+            camBox.addView(textureView)
+            card.addView(camBox)
+        } else {
             card.addView(
-                makeMutedLabel("Nota de hardware: la KD-32W800 no trae cámara integrada. Para videovisión local conecta una webcam USB UVC (o Sony BRAVIA CAM) a un puerto USB del televisor y vuelve a pulsar esta pestaña.")
+                makeMutedLabel("Nota técnica: La Sony Bravia KD-32W800 no trae cámara integrada. Conecta una webcam USB UVC estándar para ver la imagen real aquí (nunca se simula vídeo).")
             )
         }
-
         tabContentContainer.addView(card)
     }
 
-    @SuppressLint("MissingPermission")
-    private fun openFirstCameraOnSurface(surface: Surface) {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            return
-        }
-        try {
-            val mgr = getSystemService(CAMERA_SERVICE) as CameraManager
-            val firstId = mgr.cameraIdList.firstOrNull() ?: return
-            mgr.openCamera(firstId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    activeCameraDevice = camera
-                    cameraPreviewActive = true
-                    runOnUiThread { updateClockAndBadges() }
-                    runCatching {
-                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                            addTarget(surface)
-                        }
-                        @Suppress("DEPRECATION")
-                        camera.createCaptureSession(
-                            listOf(surface),
-                            object : CameraCaptureSession.StateCallback() {
-                                override fun onConfigured(session: CameraCaptureSession) {
-                                    runCatching { session.setRepeatingRequest(req.build(), null, null) }
-                                }
-                                override fun onConfigureFailed(session: CameraCaptureSession) {}
-                            },
-                            null
-                        )
-                    }
-                }
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraPreviewActive = false
-                }
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraPreviewActive = false
-                }
-            }, null)
-        } catch (_: Exception) {
-            cameraPreviewActive = false
-        }
-    }
-
-    private fun closeCameraPreview() {
-        runCatching { activeCameraDevice?.close() }
-        activeCameraDevice = null
-        cameraPreviewActive = false
-        updateClockAndBadges()
-    }
-
-    private fun renderRemoteTab() {
+    private fun renderSettingsHud() {
         val prefs = KapahTvPrefs.prefs(this)
-        val lastKey = prefs.getString(KapahTvPrefs.KEY_LAST_REMOTE_KEY, "Ninguna pulsación registrada por AccessibilityService todavía.")
-        val accessibilityEnabled = isAccessibilityServiceEnabled()
+        val sync = cachedSync
+        val card = createSectionCard("Conexión Cloud Autónoma (Sin MacBook), IA y Horario TV")
 
-        val card = createSectionCard("Botón Prime Video y Mando Sony RMF-TX520E")
-        card.addView(
-            makeBodyLabel(
-                "Estado Servicio de Accesibilidad (Sin root): ${if (accessibilityEnabled) "ACTIVO" else "INACTIVO"}",
-                if (accessibilityEnabled) "#34D399" else "#FBBF24"
-            )
-        )
-        card.addView(
-            makeBodyLabel("Última tecla capturada por el servicio: $lastKey", "#22D3EE").apply {
-                setPadding(0, dp(6), 0, dp(10))
-            }
-        )
-        card.addView(
-            makeMutedLabel(
-                "REALIDAD TÉCNICA DEL FIRMWARE SONY BRAVIA:\n" +
-                    "• En la mayoría de televisores Sony Android TV, el botón físico 'Prime Video' está reservado por el demonio de sistema de Sony y abre com.amazon.amazonvideo.livingroom antes de pasar por AccessibilityService.\n" +
-                    "• Si al pulsar Prime Video no aparece ningún código aquí debajo, el firmware bloquea su intercepción directa sin modificar el sistema.\n" +
-                    "• Alternativas legales y seguras sin root:\n" +
-                    "  1) Activa 'KAPAH Remap RMF-TX520E' en Ajustes > Accesibilidad y asigna una tecla libre del mando (p. ej. botón TV / color / guía) o el acceso directo en la fila de apps Leanback.\n" +
-                    "  2) Si no utilizas Prime Video en la TV, puedes inhabilitar temporalmente su app con ADB reversible (`adb shell pm disable-user --user 0 com.amazon.amazonvideo.livingroom`) o usar apps de reasignación estándar (Button Mapper) sobre teclas no reservadas por hardware."
-            )
-        )
-
-        val remapToggle = CheckBox(this).apply {
-            text = "Activar apertura de KAPAH TV al pulsar el keyCode/scanCode configurado"
-            isChecked = prefs.getBoolean(KapahTvPrefs.KEY_REMAP_PRIME_ENABLED, false)
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean(KapahTvPrefs.KEY_REMAP_PRIME_ENABLED, checked).apply()
-            }
-        }
-        card.addView(remapToggle)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val openAccBtn = createTvButton("Abrir Ajustes Accesibilidad TV") {
-            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(10) }
-        }
-        val testGreenKeyBtn = createTvButton("Vincular última tecla libre detectada") {
-            // Example: binds KeyEvent.KEYCODE_PROG_BLUE / last non-dpad key if stored in logs
-            prefs.edit().putInt(KapahTvPrefs.KEY_PRIME_KEYCODE, KeyEvent.KEYCODE_PROG_BLUE).apply()
-            prefs.edit().putBoolean(KapahTvPrefs.KEY_REMAP_PRIME_ENABLED, true).apply()
-            renderCurrentTab()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
-        }
-        btnRow.addView(openAccBtn)
-        btnRow.addView(testGreenKeyBtn)
-        card.addView(btnRow)
-
-        tabContentContainer.addView(card)
-    }
-
-    private fun renderPrefsTab() {
-        val prefs = KapahTvPrefs.prefs(this)
-        val card = createSectionCard("Preferencias Locales, IA y Conexión con Mac / Backend")
-
-        card.addView(makeMutedLabel("Dirección del backend KAPAH OS en red local (ej. http://192.168.1.50:3000):"))
+        card.addView(makeMutedLabel("URL del backend remoto KAPAH OS (funciona con el MacBook apagado):"))
         val urlInput = EditText(this).apply {
-            setText(prefs.getString(KapahTvPrefs.KEY_SERVER_URL, "http://192.168.1.50:3000"))
+            setText(KapahTvPrefs.getServerBaseUrl(this@MainActivity))
             setTextColor(Color.parseColor("#F1F5F9"))
             setBackgroundColor(Color.parseColor("#050912"))
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -825,257 +1024,261 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             isChecked = prefs.getBoolean(KapahTvPrefs.KEY_BRIEF_TV_REPLIES, true)
             setTextColor(Color.parseColor("#F1F5F9"))
         }
-        val memoryBox = CheckBox(this).apply {
-            text = "Recordar preferencias y contexto en el servidor"
-            isChecked = prefs.getBoolean(KapahTvPrefs.KEY_REMEMBER_PREFS, true)
+        val contVoiceBox = CheckBox(this).apply {
+            text = "Escucha continua en primer plano («KAPAH»)"
+            isChecked = prefs.getBoolean(KapahTvPrefs.KEY_MIC_ENABLED, true)
             setTextColor(Color.parseColor("#F1F5F9"))
         }
         val bootBox = CheckBox(this).apply {
-            text = "Intentar arrancar KAPAH TV automáticamente al encender en frío (BootReceiver)"
+            text = "Arrancar automáticamente al encender en frío (BootReceiver)"
             isChecked = prefs.getBoolean(KapahTvPrefs.KEY_AUTO_START_BOOT, true)
             setTextColor(Color.parseColor("#F1F5F9"))
         }
         card.addView(briefBox)
-        card.addView(memoryBox)
+        card.addView(contVoiceBox)
         card.addView(bootBox)
 
-        val currentProvider = prefs.getString(KapahTvPrefs.KEY_AI_PROVIDER, "gemini") ?: "gemini"
-        val currentModel = prefs.getString(KapahTvPrefs.KEY_AI_MODEL, "gemini-4-hydrogen") ?: "gemini-4-hydrogen"
-        val aiLabel = makeBodyLabel("Proveedor IA activo: $currentProvider · Modelo: $currentModel (las claves API se guardan solo en el servidor)", "#22D3EE").apply {
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        card.addView(aiLabel)
+        card.addView(
+            makeBodyLabel(
+                "Horario automático TV sincronizado: Lunes a Viernes ON ${sync?.braviaOnTime ?: "07:15"} / OFF ${sync?.braviaOffTime ?: "08:00"} (omite sábados y domingos).",
+                "#22D3EE",
+                14f
+            ).apply { setPadding(0, dp(10), 0, dp(6)) }
+        )
+        card.addView(
+            makeMutedLabel("Requisito KD-32W800: para encender desde reposo a las 07:15 sin estar desconectada de la corriente, activa Inicio Remoto / Wake-on-LAN en Ajustes > Red de Sony, o utiliza el temporizador interno del televisor / HDMI-CEC.")
+        )
 
-        val providerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
-            Triple("Gemini (Gratis)", "gemini", "gemini-4-hydrogen"),
-            Triple("Gemini Lite", "gemini", "gemini-3.5-flash-lite"),
-            Triple("Groq (Gratis)", "groq", "llama-3.3-70b-versatile"),
-        ).forEachIndexed { idx, (label, prov, model) ->
-            val pBtn = createTvButton(label) {
-                prefs.edit()
-                    .putString(KapahTvPrefs.KEY_AI_PROVIDER, prov)
-                    .putString(KapahTvPrefs.KEY_AI_MODEL, model)
-                    .apply()
-                renderCurrentTab()
-            }.apply {
-                textSize = 13f
-                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
-                    if (idx < 2) rightMargin = dp(8)
-                }
-            }
-            providerRow.addView(pBtn)
-        }
-        card.addView(providerRow)
-
-        val actionRow = LinearLayout(this).apply {
+        val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(14), 0, 0)
+            setPadding(0, dp(12), 0, 0)
         }
-        val saveBtn = createTvButton("Guardar y Sincronizar") {
-            val normalized = KapahTvPrefs.normalizeServerBaseUrl(urlInput.text.toString())
-            KapahTvPrefs.setServerBaseUrl(this, normalized)
+        btnRow.addView(createTvButton("Guardar y Sincronizar") {
+            val clean = KapahTvPrefs.normalizeServerBaseUrl(urlInput.text.toString())
+            KapahTvPrefs.setServerBaseUrl(this, clean)
             prefs.edit()
                 .putBoolean(KapahTvPrefs.KEY_BRIEF_TV_REPLIES, briefBox.isChecked)
-                .putBoolean(KapahTvPrefs.KEY_REMEMBER_PREFS, memoryBox.isChecked)
+                .putBoolean(KapahTvPrefs.KEY_MIC_ENABLED, contVoiceBox.isChecked)
                 .putBoolean(KapahTvPrefs.KEY_AUTO_START_BOOT, bootBox.isChecked)
                 .apply()
+            voiceEngine.setMuted(!contVoiceBox.isChecked)
+            refreshRemoteData(silent = false)
+            switchTab(TvTab.ASSISTANT)
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(8) } })
 
-            scope.launch {
-                val p = prefs.getString(KapahTvPrefs.KEY_AI_PROVIDER, "gemini") ?: "gemini"
-                val m = prefs.getString(KapahTvPrefs.KEY_AI_MODEL, "gemini-4-hydrogen") ?: "gemini-4-hydrogen"
-                KapahBackendClient.syncPreferencesToServer(
-                    normalized,
-                    p,
-                    m,
-                    briefBox.isChecked,
-                    memoryBox.isChecked
-                )
-                refreshRemoteData()
-            }
-            lastAssistantReply = "Preferencias guardadas localmente en la Sony Bravia."
-            currentTab = TvTab.ASSISTANT
-            updateTabHighlights()
-            renderCurrentTab()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(10) }
-        }
-        val webBtn = createTvButton("Abrir Web HUD (?mode=tv)") {
-            openWebHud(KapahTvPrefs.normalizeServerBaseUrl(urlInput.text.toString()))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
-        }
-        actionRow.addView(saveBtn)
-        actionRow.addView(webBtn)
-        card.addView(actionRow)
+        btnRow.addView(createTvButton("Accesibilidad Mando RMF") {
+            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f) })
 
+        card.addView(btnRow)
         tabContentContainer.addView(card)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun openWebHud(baseUrl: String) {
-        if (baseUrl.isBlank()) {
-            lastAssistantReply = "Introduce primero la dirección HTTP de tu servidor KAPAH OS para abrir el Web HUD."
-            currentTab = TvTab.ASSISTANT
-            updateTabHighlights()
-            renderCurrentTab()
-            return
-        }
-        try {
-            val wvPkg = WebView.getCurrentWebViewPackage()
-            if (wvPkg == null) {
-                lastAssistantReply = "Android System WebView no está disponible en esta TV; continúa usando la interfaz nativa de KAPAH TV."
-                currentTab = TvTab.ASSISTANT
-                updateTabHighlights()
-                renderCurrentTab()
+    private fun finishLocalVoiceReply(replyText: String) {
+        lastAssistantReply = replyText
+        conversationLog.add(ConversationTurn("assistant", replyText))
+        voiceEngine.setBusyProcessing(false)
+        if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+        speakSpanish(replyText)
+    }
+
+    private fun submitAiPrompt(prompt: String) {
+        val prefs = KapahTvPrefs.prefs(this)
+        val serverUrl = KapahTvPrefs.getServerBaseUrl(this)
+        val briefMode = prefs.getBoolean(KapahTvPrefs.KEY_BRIEF_TV_REPLIES, true)
+        lastTranscript = prompt
+        conversationLog.add(ConversationTurn("user", prompt))
+        voiceEngine.setBusyProcessing(true)
+        voiceState = VoiceEngineState.THINKING
+        voiceStatusMsg = "Procesando orden..."
+        orbView?.orbMode = VoiceEngineState.THINKING
+        voiceStatusText?.text = voiceStatusMsg
+        if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+
+        when (val localIntent = LocalVoiceRouter.match(prompt)) {
+            is LocalIntentResult.CreateTimer -> {
+                val targetMs = System.currentTimeMillis() + localIntent.durationSeconds * 1000L
+                val localTimer = TvTimerModel(
+                    id = System.currentTimeMillis(),
+                    label = localIntent.label,
+                    durationSeconds = localIntent.durationSeconds,
+                    targetEpochMs = targetMs,
+                    status = "running",
+                )
+                activeTimers.add(localTimer)
+                TimerAndReminderManager.saveLocalTimers(this, activeTimers)
+                updateTopTelemetry()
+                scope.launch {
+                    KapahBackendClient.createRemoteTimer(serverUrl, localIntent.label, localIntent.durationSeconds)
+                    refreshRemoteData(silent = true)
+                    val mins = localIntent.durationSeconds / 60
+                    val secs = localIntent.durationSeconds % 60
+                    val spanText = if (mins > 0) "$mins minutos" else "$secs segundos"
+                    finishLocalVoiceReply("Temporizador ${localIntent.label} iniciado durante $spanText.")
+                }
                 return
             }
 
-            webContainer.removeAllViews()
-            webView = WebView(this).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                webViewClient = object : WebViewClient() {
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: WebResourceError?
-                    ) {
-                        if (request?.isForMainFrame == true) {
-                            runOnUiThread {
-                                webStatusBanner.text =
-                                    "No se pudo conectar con $baseUrl (${error?.description ?: "error de red"}). Pulsa 'Volver a TV Nativa'."
-                            }
-                        }
+            LocalIntentResult.CheckBus174 -> {
+                scope.launch {
+                    val res = KapahBackendClient.fetchTransit(serverUrl, "5255", "174")
+                    val transitModel = res.getOrNull() ?: cachedSync?.transit
+                    val reply = if (transitModel != null && transitModel.departures.isNotEmpty()) {
+                        val next = transitModel.departures.first()
+                        val eta = next.estimateMinutes?.let {
+                            if (it <= 0) "llegando ahora mismo" else "en $it minutos"
+                        } ?: "a las ${next.scheduledTime ?: "hora programada"}"
+                        "El autobús ${next.line} en parada ${transitModel.stopId} pasa $eta (${next.sourceLabel})."
+                    } else {
+                        transitModel?.statusMessage
+                            ?: "No hay datos de llegada disponibles para el bus 174 en este momento."
                     }
+                    finishLocalVoiceReply(reply)
                 }
-                webChromeClient = object : WebChromeClient() {
-                    override fun onPermissionRequest(request: PermissionRequest) {
-                        runOnUiThread {
-                            val allowed = mutableListOf<String>()
-                            request.resources.forEach { res ->
-                                if (res == PermissionRequest.RESOURCE_AUDIO_CAPTURE &&
-                                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    allowed.add(res)
-                                } else if (res == PermissionRequest.RESOURCE_VIDEO_CAPTURE &&
-                                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    allowed.add(res)
-                                }
-                            }
-                            if (allowed.isNotEmpty()) request.grant(allowed.toTypedArray())
-                            else request.deny()
-                        }
-                    }
-                }
-                loadUrl("$baseUrl/?mode=tv")
+                return
             }
-            webContainer.addView(webView)
-            webOverlay.visibility = View.VISIBLE
-            nativeShell.visibility = View.GONE
-            webModeOpen = true
-        } catch (e: Exception) {
-            lastAssistantReply = "WebView no pudo iniciarse de forma segura (${e.message}). KAPAH sigue funcionando en modo nativo."
-            closeWebHud()
-        }
-    }
 
-    private fun closeWebHud() {
-        runCatching { webView?.stopLoading() }
-        runCatching { webView?.destroy() }
-        webView = null
-        webContainer.removeAllViews()
-        webOverlay.visibility = View.GONE
-        nativeShell.visibility = View.VISIBLE
-        webModeOpen = false
-    }
+            LocalIntentResult.CheckClock -> {
+                val nowStr = SimpleDateFormat("HH:mm", Locale("es", "ES")).format(Date())
+                finishLocalVoiceReply("Son las $nowStr.")
+                return
+            }
 
-    private fun isAccessibilityServiceEnabled(): Boolean {
-        val expected = "$packageName/${KeyMapperAccessibilityService::class.java.name}"
-        val enabled = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        return TextUtils.SimpleStringSplitter(':').apply { setString(enabled) }.any {
-            it.equals(expected, ignoreCase = true)
-        }
-    }
+            LocalIntentResult.CheckStudyToday -> {
+                val summary = cachedSync?.studyTodaySummary?.takeIf { it.isNotBlank() }
+                    ?: "No hay sesiones de estudio registradas para hoy."
+                finishLocalVoiceReply(summary)
+                return
+            }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        if (webModeOpen) {
-            closeWebHud()
-            return
-        }
-        if (currentTab != TvTab.ASSISTANT) {
-            currentTab = TvTab.ASSISTANT
-            updateTabHighlights()
-            renderCurrentTab()
-            return
-        }
-        super.onBackPressed()
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        renderCurrentTab()
-    }
-
-    override fun onDestroy() {
-        clockHandler.removeCallbacks(clockRunnable)
-        stopVoiceDictation()
-        closeCameraPreview()
-        closeWebHud()
-        runCatching { tts?.stop(); tts?.shutdown() }
-        scope.cancel()
-        super.onDestroy()
-    }
-
-    private fun createSectionCard(title: String): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B1324"))
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-            addView(
-                TextView(this@MainActivity).apply {
-                    text = title
-                    textSize = 18f
-                    setTypeface(Typeface.DEFAULT_BOLD)
-                    setTextColor(Color.parseColor("#38BDF8"))
-                    setPadding(0, 0, 0, dp(10))
+            LocalIntentResult.CheckReminders -> {
+                val pending = cachedSync?.reminders.orEmpty().filter { !it.isDone }
+                val reply = if (pending.isEmpty()) {
+                    "No tienes recordatorios pendientes."
+                } else {
+                    "Tienes ${pending.size} recordatorios: ${pending.take(3).joinToString(", ") { it.title }}."
                 }
-            )
+                finishLocalVoiceReply(reply)
+                return
+            }
+
+            LocalIntentResult.Unmatched -> {
+                voiceStatusMsg = "Consultando KAPAH Brain (IA gratuita)..."
+                voiceStatusText?.text = voiceStatusMsg
+            }
+        }
+
+        scope.launch {
+            val res = KapahBackendClient.sendBrainPrompt(serverUrl, prompt, briefMode)
+            res.onSuccess { replyObj ->
+                lastAssistantReply = replyObj.reply
+                val shownTurn = if (!replyObj.failoverNote.isNullOrBlank()) {
+                    "${replyObj.reply}\n[${replyObj.failoverNote}]"
+                } else {
+                    replyObj.reply
+                }
+                conversationLog.add(ConversationTurn("assistant", shownTurn))
+                refreshRemoteData(silent = true)
+                if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+                speakSpanish(replyObj.reply)
+            }.onFailure { err ->
+                val msg = "IA gratuita no disponible temporalmente: ${err.message ?: "sin conexión"}."
+                lastAssistantReply = msg
+                conversationLog.add(ConversationTurn("assistant", msg))
+                voiceEngine.setBusyProcessing(false)
+                if (currentTab == TvTab.ASSISTANT) renderCurrentTab()
+            }
         }
     }
 
-    private fun createTvButton(label: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
+    private fun speakSpanish(text: String) {
+        if (!ttsReady || text.isBlank()) {
+            voiceEngine.openFollowUpConversationWindow(12_000L)
+            return
+        }
+        voiceState = VoiceEngineState.SPEAKING
+        orbView?.orbMode = VoiceEngineState.SPEAKING
+        voiceStatusText?.text = "KAPAH respondiendo..."
+        tts?.speak(text.take(450), TextToSpeech.QUEUE_FLUSH, null, "kapah_tv_tts")
+        // Backup safety resume if TTS engine doesn't fire UtteranceProgressListener
+        uiHandler.postDelayed({
+            if (voiceState == VoiceEngineState.SPEAKING) {
+                voiceEngine.openFollowUpConversationWindow(15_000L)
+            }
+        }, 7000L)
+    }
+
+    private fun refreshRemoteData(silent: Boolean) {
+        val baseUrl = KapahTvPrefs.getServerBaseUrl(this)
+        scope.launch {
+            val res = KapahBackendClient.fetchSync(baseUrl)
+            res.onSuccess { sync ->
+                isOfflineMode = false
+                cachedSync = sync
+                activeTimers = TimerAndReminderManager.mergeRemoteTimers(this@MainActivity, sync.timers).toMutableList()
+                KapahTvPrefs.prefs(this@MainActivity).edit()
+                    .putString(KapahTvPrefs.KEY_CACHED_SYNC_JSON, sync.rawJson)
+                    .putString(KapahTvPrefs.KEY_WAKE_WORD, sync.wakeWord)
+                    .apply()
+                updateTopTelemetry()
+                if (!silent || currentTab == TvTab.ASSISTANT || currentTab == TvTab.BUS_174 || currentTab == TvTab.STUDY) {
+                    renderCurrentTab()
+                }
+            }.onFailure {
+                isOfflineMode = true
+                val fallbackWeather = KapahBackendClient.fetchOpenMeteoFallback()
+                cachedSync = cachedSync?.copy(weatherLine = fallbackWeather)
+                updateTopTelemetry()
+                if (!silent) renderCurrentTab()
+            }
+        }
+    }
+
+    private fun loadCachedSync() {
+        val raw = KapahTvPrefs.prefs(this).getString(KapahTvPrefs.KEY_CACHED_SYNC_JSON, "") ?: ""
+        if (raw.isNotBlank()) {
+            runCatching { cachedSync = KapahBackendClient.parseSyncJson(raw) }
+        }
+    }
+
+    private fun createSectionCard(titleText: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_tv_card)
+            setPadding(dp(18), dp(14), dp(18), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+            addView(TextView(this@MainActivity).apply {
+                text = titleText
+                textSize = 17f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(Color.parseColor("#E0F2FE"))
+                setPadding(0, 0, 0, dp(10))
+            })
+        }
+
+    private fun createTvButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 15f
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setBackgroundResource(R.drawable.dpad_focus_bg)
+            textSize = 13f
             isFocusable = true
-            isFocusableInTouchMode = true
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            isFocusableInTouchMode = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setBackgroundResource(R.drawable.bg_tv_focus_btn)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener { onClick() }
         }
-    }
 
-    private fun makeBodyLabel(text: String, colorHex: String): TextView =
+    private fun makeBodyLabel(text: String, hexColor: String, sizeSp: Float): TextView =
         TextView(this).apply {
             this.text = text
-            textSize = 15f
-            setTextColor(Color.parseColor(colorHex))
+            textSize = sizeSp
+            setTextColor(Color.parseColor(hexColor))
         }
 
     private fun makeMutedLabel(text: String): TextView =

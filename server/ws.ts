@@ -4,7 +4,21 @@ import { WebSocket, WebSocketServer } from 'ws';
 let wss: WebSocketServer | null = null;
 
 export function initWebSocketServer(server: HttpServer): WebSocketServer {
-  wss = new WebSocketServer({ server, path: '/ws' });
+  wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '/', 'http://127.0.0.1');
+      if (url.pathname !== '/ws') {
+        return;
+      }
+      wss?.handleUpgrade(request, socket, head, (ws) => {
+        wss?.emit('connection', ws, request);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
 
   wss.on('connection', (socket) => {
     broadcastEvent('clients:count', { connectedClients: getConnectedClientCount() });

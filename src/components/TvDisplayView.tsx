@@ -6,6 +6,7 @@ import {
   Calendar,
   Camera,
   CloudSun,
+  GraduationCap,
   Maximize2,
   Mic,
   Minimize2,
@@ -13,6 +14,7 @@ import {
   Send,
   Sparkles,
   Target,
+  Timer,
   Tv,
   VolumeX,
 } from 'lucide-react';
@@ -495,12 +497,12 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
             </div>
           </section>
 
-          {/* Morning Bus Transit + Tasks */}
+          {/* Morning Bus 174 (Stop 5255) + Active Timers + Today Study */}
           <section className="lg:col-span-4 rounded-xl border border-sky-400/20 bg-slate-950/65 p-5 space-y-4">
             <div className="flex items-center gap-2 border-b border-sky-400/15 pb-2.5">
               <Bus className="w-5 h-5 text-cyan-400" />
               <h3 className="font-display text-lg font-semibold text-slate-100">
-                Autobuses ({snapshot.transitConfig.city})
+                Bus {snapshot.transitConfig.favorite_lines || '174'} · Parada {snapshot.transitConfig.stop_id || '5255'}
               </h3>
             </div>
 
@@ -528,17 +530,54 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({
               </ul>
             )}
 
+            {snapshot.timers.some((t) => t.status === 'running') && (
+              <div className="border-t border-sky-400/15 pt-3 space-y-2">
+                <div className="flex items-center gap-2">
+                  <Timer className="w-5 h-5 text-cyan-400" />
+                  <h3 className="font-display text-lg font-semibold text-slate-100">
+                    Temporizadores
+                  </h3>
+                </div>
+                <ul className="space-y-1.5 text-sm">
+                  {snapshot.timers
+                    .filter((t) => t.status === 'running')
+                    .slice(0, 2)
+                    .map((t) => {
+                      const remSec = Math.max(0, Math.floor((t.target_epoch_ms - now.getTime()) / 1000));
+                      const m = Math.floor(remSec / 60);
+                      const s = remSec % 60;
+                      return (
+                        <li key={t.id} className="flex items-center justify-between gap-2">
+                          <span className="text-slate-200 truncate">{t.label}</span>
+                          <span className="font-mono font-bold text-cyan-300 tabular-nums">
+                            {String(m).padStart(2, '0')}:{String(s).padStart(2, '0')}
+                          </span>
+                        </li>
+                      );
+                    })}
+                </ul>
+              </div>
+            )}
+
             <div className="border-t border-sky-400/15 pt-3 space-y-2">
               <div className="flex items-center gap-2">
-                <Bell className="w-5 h-5 text-cyan-400" />
+                <GraduationCap className="w-5 h-5 text-cyan-400" />
                 <h3 className="font-display text-lg font-semibold text-slate-100">
-                  Tareas Pendientes
+                  Estudio y Tareas
                 </h3>
               </div>
               <ul className="space-y-1.5 text-sm text-slate-200">
+                {snapshot.studySessions
+                  .filter((s) => s.session_date === now.toISOString().slice(0, 10) && s.status === 'pending')
+                  .slice(0, 2)
+                  .map((s) => (
+                    <li key={`study-${s.id}`} className="truncate text-cyan-200">
+                      · Estudio: {s.topic} ({s.duration_minutes}m)
+                    </li>
+                  ))}
                 {snapshot.tasks
                   .filter((t) => t.status !== 'completed')
-                  .slice(0, 3)
+                  .slice(0, 2)
                   .map((t) => (
                     <li key={t.id} className="truncate">
                       · {t.title}

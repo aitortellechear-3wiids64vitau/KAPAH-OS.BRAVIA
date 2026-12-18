@@ -1,72 +1,62 @@
 # AUDITORÍA TÉCNICA DEL PROYECTO — `PROJECT_AUDIT.md`
 
-Fecha de auditoría: 2026-12-17  
-Alcance: Revisión integral del código fuente, dependencias, compilación, seguridad, arquitectura y diagnóstico del cierre inesperado de la aplicación Android TV en **Sony Bravia KD-32W800**.
+Última actualización: 2026-12-18  
+Alcance: Auditoría de independencia respecto al MacBook, fallos de cámara y micrófono en Android TV (Sony Bravia KD-32W800), transporte EMT Madrid (parada `5255`, línea `174`), temporizadores, recordatorios, planificador de estudio inteligente, automatización eléctrica L-V (`07:15` / `08:00`) y restricción de workflows GitHub Actions.
 
 ---
 
-## 1. Inventario del proyecto existente
+## 1. Diagnóstico de la arquitectura anterior
 
-| Capa | Ubicación | Stack real encontrado | Estado verificado antes de la reconstrucción |
-| :--- | :--- | :--- | :--- |
-| **Web + PWA** | `/src/`, `/public/`, `vite.config.ts`, `index.html` | React 19, TypeScript 7, Tailwind CSS v4, `vite-plugin-pwa`, Lucide Icons | Compila (`tsc --noEmit` y `vite build` pasan). Modo TV web (`?mode=tv`) existente, pero sin gestión completa de foco D-Pad ni configuración multi-proveedor de IA ni clima real. |
-| **Backend Principal** | `/server.ts`, `/server/` | Node 22 (`node:sqlite`), Express 4, WebSockets (`ws`), `@google/genai` | Operativo en puerto `3000`. Usa `ai.interactions.create` con `gemini-4-hydrogen`, `gemini-3.8-flash-lite-tts` y `gemini-3.5-transcribe`. Falta endpoint meteorológico gratuito real (Open-Meteo), soporte de modo conciso para TV (`briefTvReplies`), configuración dinámica de modelo/proveedor y endpoints de sincronización específicos para `KAPAH INFO CRT`. |
-| **Companion macOS Python** | `/python-backend/` | FastAPI, Uvicorn, `httpx`, Stockfish CLI | Sintaxis válida (`py_compile`), pensado para Stockfish en Apple Silicon; NO genera una aplicación `.app` nativa macOS. |
-| **Android TV (`KAPAH TV`)** | `/tv-display/android-tv/` | Kotlin + Gradle 8.7.2 + AndroidX AppCompat/Leanback + `WebView` | **FALLA CRÍTICA AL ABRIR EL APK** (ver sección 2). Carece de Gradle Wrapper (`gradlew`), iconos/banners Leanback, interfaz nativa sin depender de WebView, comprobación real de cámara/micrófono y recuperación offline. |
-| **macOS `.app`** | *(No existía)* | — | Solo existía backend Python CLI; no existía proyecto SwiftUI/AppKit ni paquete `.app`. |
-| **iOS `.ipa` / Xcode** | `/mobile/` | Solo documentación PWA Safari | No existía proyecto nativo Xcode / SwiftUI. |
-| **DIGI Android TV (`KAPAH INFO CRT`)** | *(No existía)* | — | No existía ninguna aplicación independiente con estética CRT ni persistencia local. |
-| **CI/CD GitHub Actions** | `/.github/workflows/ci.yml` | Solo job Node + Python syntax | No compilaba APKs Android TV, ni macOS `.app.zip`, ni validaba iOS Xcode, ni empaquetaba `KAPAH-Web.zip`. |
+### A. Dependencia del MacBook (Resuelta)
+- **Problema detectado**: `tv-display/android-tv/.../MainActivity.kt` y `KapahTvPrefs.kt` inicializaban `KEY_SERVER_URL` a `http://192.168.1.50:3000` (IP LAN del MacBook) o cadena vacía, obligando a tener el servidor encendido en el MacBook para usar IA, calendario, transporte y recordatorios en la TV.
+- **Solución implementada**:
+  - `KapahTvPrefs` pasa a usar por defecto la URL cloud de KAPAH (`https://ais-pre-5hhqyf2mic2kxphjgqf4zp-685024783788.europe-west1.run.app`), configurable desde Ajustes de la TV si el usuario aloja su propia instancia.
+  - Todas las claves API (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `EMT_CLIENT_ID`, `EMT_PASS_KEY`, etc.) se mantienen **exclusivamente** en el servidor remoto.
+  - Caché offline persistente en la TV (`SharedPreferences`) + temporizadores/recordatorios locales + acceso directo a Open-Meteo cuando no hay red hacia el backend.
+
+### B. Cámara en Android TV (Por qué fallaba y cómo se corrige)
+- **Fallos detectados en `MainActivity.kt`**:
+  1. El botón `camTestBtn` ("Probar Cámara Real") no iniciaba ningún flujo de cámara ni refrescaba la disponibilidad: solo llamaba a `renderCurrentTab()`.
+  2. `openFirstCameraOnSurface` abría `CameraDevice` y `createCaptureSession` con `handler = null` sobre el hilo principal, sin `HandlerThread` dedicado, sin ajustar la relación de aspecto del `SurfaceTexture` ni cerrar sesiones previas antes de reabrir.
+  3. No existía `CameraManager.AvailabilityCallback` para detectar en caliente la conexión o desconexión de una webcam USB UVC estándar en la KD-32W800.
+- **Solución implementada**: Nuevo módulo `CameraHardwareController.kt` con `HandlerThread`, `CameraManager.AvailabilityCallback`, cierre seguro de `CameraCaptureSession`/`CameraDevice`, ajuste de buffer del `TextureView` y mensaje honesto si la Sony Bravia KD-32W800 no tiene ninguna cámara física conectada (sin simular jamás vídeo falso).
+
+### C. Micrófono y Voz Continua en Android TV (Por qué fallaba y cómo se corrige)
+- **Fallos detectados en `MainActivity.kt`**:
+  1. `KEY_MIC_ENABLED` estaba a `false` por defecto, bloqueando el micrófono hasta entrar manualmente en otra pestaña.
+  2. Solo existía dictado puntual por botón (`startVoiceDictation`), sin bucle continuo con detección de palabra de activación `"KAPAH"` ni ventana de conversación seguida tras la respuesta TTS.
+  3. Si la Sony Bravia devolvía error en `SpeechRecognizer` (p. ej. códigos 5, 7, 9 o ausencia de reconocimiento continuo en la ROM Android TV), no existía respaldo de captura real.
+  4. No se verificaba con `AudioRecord` si entraba audio PCM real o si el micrófono físico estaba desconectado/silenciado.
+- **Solución implementada**: Nuevo módulo `VoiceAssistantEngine.kt` con:
+  - Solicitud clara de `RECORD_AUDIO` al abrir la app.
+  - Monitorización real de amplitud PCM con `AudioRecord` (sin grabar en disco) para verificar señal real de entrada y alimentar la visualización animada del orbe HUD.
+  - Bucle continuo en primer plano con `SpeechRecognizer` (`es-ES`) + detección de `"KAPAH"` + modo conversación continua de seguimiento tras responder por TTS.
+  - Respaldo automático con captura temporal en memoria (`AudioRecord` WAV corto por detección de voz / pulsación) enviado a `/api/brain/transcribe` cuando `SpeechRecognizer` falla o no está disponible.
+  - Parada automática en `onPause()` / `onStop()` (cero escucha en segundo plano) + botón visible de silencio/activación de micrófono.
+
+### D. EMT Madrid Bus `174` en Parada `5255`
+- **Problema detectado**: `server/db.ts` inicializaba `transit_config` con `stop_id = ''` y `favorite_lines = ''`.
+- **Solución implementada**: Valor por defecto y migración automática de configuraciones vacías a `city = 'Madrid'`, `provider = 'emt_madrid'`, `stop_id = '5255'`, `stop_name = 'Parada 5255 · Línea 174'`, `favorite_lines = '174'`, manteniendo edición completa desde el Centro de Control Web. Nunca inventa tiempos si faltan `EMT_CLIENT_ID` / `EMT_PASS_KEY` o la API está caída.
+
+### E. Temporizadores, Recordatorios con Fecha/Hora y Planificador de Estudio
+- **Faltaban**: Persistencia real de temporizadores en TV y servidor, recordatorios con fecha/hora y notificaciones locales, y motor inteligente de planificación de estudio para exámenes.
+- **Solución implementada**:
+  - `server/study.ts` + tablas `study_exams`, `study_sessions`, `study_unavailable_days`, `timers` y `bravia_schedule`.
+  - Motor de planificación que calcula carga recomendada según dificultad y temas, evita atracones el último día, reserva repaso final, explica el reparto y se reajusta al completar sesiones o marcar días no disponibles.
+  - `TimerAndReminderManager.kt` en Android TV con cuenta atrás persistente en tiempo real, alerta sonora (`ToneGenerator`) + notificación al finalizar, y supervivencia ante cierres/reinicios de la app.
+
+### F. Encendido y Apagado Programado Sony Bravia KD-32W800 (L-V `07:15` / `08:00`)
+- **Realidad técnica documentada con transparencia**:
+  - Una app Android TV normal sin privilegios de sistema ni fabricante NO puede encender un televisor que esté en *apagado eléctrico completo* (desenchufado o *deep standby* sin interfaz de red activa).
+  - Para que funcione de lunes a viernes a las `07:15` (y se apague a las `08:00`, omitiendo sábados y domingos) mediante KAPAH:
+    1. **Apagado (`08:00`)**: Posible por Control IP Bravia (`/sony/system` `setPowerStatus: false`) o mediante Home Assistant / HDMI-CEC.
+    2. **Encendido (`07:15`)**: Requiere que la KD-32W800 tenga activado **Inicio remoto / Wake-on-LAN (WoL)** y red en reposo (lo que aumenta ligeramente el consumo en espera) usando paquete mágico WoL + `setPowerStatus: true`, o bien **Temporizador de encendido interno** del propio televisor Sony, o dispositivo externo conectado por **HDMI-CEC**, o **enchufe inteligente** en Home Assistant.
+  - KAPAH implementa la programación L-V (`07:15` / `08:00`), envío de WoL (`dgram` UDP), Control IP Bravia y comprobación honesta de requisitos en el Centro de Control y la TV.
 
 ---
 
-## 2. Diagnóstico exacto del cierre inesperado (Crash) en Android TV (`tv-display/android-tv/`)
-
-Tras auditar `AndroidManifest.xml`, `MainActivity.kt`, `BootReceiver.kt`, `KeyMapperAccessibilityService.kt` y `app/build.gradle.kts`, se identificaron **5 fallos críticos y estructurales** que provocan el cierre al abrir el APK o lo hacen inestable en Sony Bravia KD-32W800:
-
-### Causa raíz 1 — Incompatibilidad fatal entre `AppCompatActivity` y el tema del Manifest (CRASH INMEDIATO EN `onCreate`)
-- En `AndroidManifest.xml` línea 21:
-  ```xml
-  android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-  ```
-- En `MainActivity.kt` línea 17:
-  ```kotlin
-  class MainActivity : AppCompatActivity()
-  ```
-- **Por qué explota:** `AppCompatActivity` exige obligatoriamente en tiempo de ejecución un tema descendiente de `Theme.AppCompat`. Durante `super.onCreate()` / `setContentView()`, `AppCompatDelegateImpl.createSubDecor()` comprueba el atributo `windowActionBar` y lanza inmediatamente:
-  ```text
-  java.lang.IllegalStateException: You need to use a Theme.AppCompat theme (or descendant) with this activity.
-  ```
-  Esto provoca un cierre instantáneo (`FATAL EXCEPTION: main`) nada más pulsar el icono de la app tras instalar el APK.
-
-### Causa raíz 2 — Ausencia de manejo de excepciones y fallback ante fallo/actualización de `WebView`
-- `MainActivity.kt` instancia `WebView(this)` sin bloque `try/catch` (`MissingWebViewPackageException` o fallo de inicialización durante actualización de Android System WebView en TV).
-- Además, `onPermissionRequest` llamaba a `request.grant(...)` sin garantizar ejecución en el hilo principal (`runOnUiThread`) ni comprobar previamente los permisos Android en tiempo de ejecución (`RECORD_AUDIO` / `CAMERA`), provocando `SecurityException` o bloqueo en determinados WebViews de Android TV.
-- Si el servidor del Mac no respondía en red local, la app dependía al 100 % de `WebView`, sin pantalla nativa de recuperación ni uso autónomo.
-
-### Causa raíz 3 — Falta de recursos obligatorios de Android TV Launcher (`banner` / `icon`) y `AlertDialog` frágil al arrancar
-- `AndroidManifest.xml` no definía `android:icon` ni `android:banner` para `LEANBACK_LAUNCHER`.
-- En el primer arranque sin `server_url`, lanzaba un `AlertDialog` nativo de framework (`android.app.AlertDialog`) sobre una actividad AppCompat sin tema AppCompat, con `setCancelable(false)` y sin navegación por botones grandes adaptada al mando RMF-TX520E.
-
-### Causa raíz 4 — `BootReceiver` en Android 9/10+ y restricciones de arranque en segundo plano
-- En `BootReceiver.kt`, `context.startActivity(launchIntent)` se ejecutaba sin protección `try/catch` y sin verificar restricciones de Android 10+ para iniciar actividades desde segundo plano. Aunque en Android TV muchas Sony Bravia permiten `BOOT_COMPLETED`, en versiones recientes o tras salidas de *Standby/Eco* (`SCREEN_ON`) puede bloquearse o no emitirse `BOOT_COMPLETED`.
-
-### Causa raíz 5 — Ausencia de Gradle Wrapper (`gradlew`) para compilación reproducible
-- La carpeta `/tv-display/android-tv/` contenía `build.gradle.kts` pero no incluía `gradle/wrapper/gradle-wrapper.properties` ni script `gradlew`, impidiendo compilar en máquinas limpias o en GitHub Actions sin preinstalación manual.
-
----
-
-## 3. Auditoría de hardware, permisos, IA y seguridad
-
-1. **Claves y secretos**:
-   - Actualmente `GEMINI_API_KEY`, `EMT_CLIENT_ID`, `EMT_PASS_KEY`, `SONY_BRAVIA_IP/PSK`, `HOME_ASSISTANT_TOKEN`, `APPLE_SHORTCUT_SECRET` y `ALEXA_WEBHOOK_SECRET` se gestionan únicamente en el servidor (`process.env`). Se mantendrá estrictamente esta regla: **ninguna clave secreta dentro de APK, IPA, `.app` ni bundle frontend**.
-2. **IA Conversacional y nivel gratuito**:
-   - El backend usa actualmente `@google/genai` con `gemini-4-hydrogen` (que soporta capa gratuita en Google AI Studio con límites de cuota).
-   - Se ampliará el backend para soportar selección configurable de proveedor/modelo (Gemini nivel gratuito por defecto `gemini-4-hydrogen` / `gemini-3.5-flash-lite`, más compatibilidad opcional server-side con Groq Free Tier y OpenRouter Free Tier), modo de respuestas breves para TV y manejo explícito de errores sin inventar respuestas.
-3. **Botón Prime Video del mando Sony RMF-TX520E**:
-   - En Sony Bravia Android TV, los botones de streaming dedicados pueden ser interceptados por el servicio propietario del fabricante antes de llegar a aplicaciones de terceros o a `AccessibilityService`. Se implementará detección real diagnóstica + opciones legales/seguras si el firmware lo bloquea (accesos directos, botón TV/color, o desactivación reversible por ADB si el usuario decide no usar Prime Video).
-4. **Capacidades reales del entorno actual de ejecución**:
-   - Este entorno de desarrollo corre sobre **Debian Linux x86_64** con Node 22 y Python 3. No dispone localmente de Android SDK/JDK, ni de macOS/Xcode (`swiftc` Darwin / `codesign` / `xcodebuild`).
-   - Por tanto:
-     - **Web + Backend Node.js**: se compilarán, probarán y empaquetarán directamente en este entorno (`KAPAH-Web.zip` verificable).
-     - **Android TV (`KAPAH-TV.apk` y `KAPAH-INFO-CRT.apk`)**, **macOS (`KAPAH-macOS-ARM64.app.zip`)** e **iOS (Xcode / `.ipa` condicional)**: se crearán los proyectos completos y se configurarán workflows independientes de GitHub Actions (`ubuntu-latest` con Android SDK y `macos-14` Apple Silicon con Xcode) con verificación estricta de artefactos no vacíos.
+## 2. Regla de Workflows GitHub Actions
+- Se conservan únicamente:
+  - `.github/workflows/build-android-kapah-tv.yml` (KAPAH Bravia Principal)
+  - `.github/workflows/build-android-info-crt.yml` (KAPAH INFO CRT — proyecto conservado intacto sin cambios)
+- Se eliminaron `build-web.yml`, `build-macos.yml` y `build-ios.yml` para restringir GitHub Actions exclusivamente a KAPAH Bravia y KAPAH INFO CRT.

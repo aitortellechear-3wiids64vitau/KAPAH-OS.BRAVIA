@@ -63,29 +63,11 @@ export function useVoiceWakeWord({
   const speakSpanish = useCallback(
     async (text: string) => {
       if (notificationsMuted || !text.trim()) return;
-      try {
-        setOrbState('speaking');
-        const res = await fetch('/api/brain/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text }),
-        });
-        if (!res.ok) {
-          setOrbState('idle');
-          return;
-        }
-        const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
-        if (!data.audioBase64) {
-          setOrbState('idle');
-          return;
-        }
-        const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
-        audio.onended = () => setOrbState('idle');
-        audio.onerror = () => setOrbState('idle');
-        await audio.play();
-      } catch {
-        setOrbState('idle');
-      }
+      const { speakSpanishLocally } = await import('../utils/localSpeech');
+      await speakSpanishLocally(text, {
+        onStart: () => setOrbState('speaking'),
+        onEnd: () => setOrbState('idle'),
+      });
     },
     [notificationsMuted]
   );
@@ -112,12 +94,16 @@ export function useVoiceWakeWord({
             platform: options?.platform,
           }),
         });
-        const data = (await res.json()) as { reply?: string; error?: string };
+        const data = (await res.json()) as {
+          reply?: string;
+          error?: string;
+          failoverNote?: string;
+        };
         if (!res.ok) {
           throw new Error(data.error || `Error HTTP ${res.status}`);
         }
         const reply = data.reply || 'Orden ejecutada.';
-        setLastReply(reply);
+        setLastReply(data.failoverNote ? `${reply} (${data.failoverNote})` : reply);
         if (onCommandCompleted) {
           await onCommandCompleted();
         }
